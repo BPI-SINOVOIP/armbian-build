@@ -1,0 +1,54 @@
+#!/bin/sh
+# BPI-M2C 低電量正常關機，補上 Android healthd 的角色。
+# vendor charger-manager 的 DT 沒設 cm-uvlo-shutdown-mode，預設是 Android 模式：電池見底時核心只把電量設成 0，
+# 等 Android healthd 關機。Armbian 沒有 healthd，2026-11-02 實測只靠電池約 38 小時後由 PMIC 硬體截止直接斷電，
+# 下次開機 fsck 要重播 rootfs 日誌。這裡改成：沒有任何外部供電、電池放電中，且電量或電壓低於門檻連續數次，
+# 就 systemctl poweroff。有外部供電（Mains／USB／Wireless 任一 online）或電池不是 Discharging 時一律不動，
+# 所以插著線開機、電量讀 0 但正在充電也不會關機。關機後插上 USB 線，PMIC 會自動開機。
+set -u
+# 環境變數只供主機端測試替換 sysfs 與關機命令；板上一律用預設值。
+ps=${M2C_BG_PS:-/sys/class/power_supply}
+poweroff_cmd=${M2C_BG_POWEROFF:-systemctl poweroff}
+interval=${M2C_BG_INTERVAL:-30}
+cap_min=${M2C_BG_CAP_MIN:-3}
+uv_min=${M2C_BG_UV_MIN:-3400000}
+confirm=${M2C_BG_CONFIRM:-3}
+
+bat=$ps/battery
+rd() { cat "$1" 2>/dev/null || echo "${2:-}"; }
+# 讀不到或不是數字時當作安全值，不因此關機。
+num() { case $1 in '' | *[!0-9]*) echo "$2" ;; *) echo "$1" ;; esac; }
+
+external_power() {
+    for d in "$ps"/*; do
+        case $(rd "$d/type") in
+            Mains | USB* | Wireless) [ "$(rd "$d/online" 0)" = 1 ] && return 0 ;;
+        esac
+    done
+    return 1
+}
+
+low=0
+printf 'm2c-battery-guard：開始（每 %s 秒檢查；無外部供電、放電中，且電量 ≤ %s%% 或電壓 ≤ %s µV 連續 %s 次就關機）\n' \
+    "$interval" "$cap_min" "$uv_min" "$confirm"
+while sleep "$interval"; do
+    if external_power || [ "$(rd "$bat/status")" != Discharging ]; then
+        [ "$low" -eq 0 ] || printf 'm2c-battery-guard：有外部供電或電池不再放電，取消關機\n'
+        low=0
+        continue
+    fi
+    cap=$(num "$(rd "$bat/capacity")" 100)
+    uv=$(num "$(rd "$bat/voltage_now")" 9999999)
+    if [ "$cap" -gt "$cap_min" ] && [ "$uv" -gt "$uv_min" ]; then
+        [ "$low" -eq 0 ] || printf 'm2c-battery-guard：電量 %s%%、電壓 %s µV，回到門檻以上，取消關機\n' "$cap" "$uv"
+        low=0
+        continue
+    fi
+    low=$((low + 1))
+    printf 'm2c-battery-guard：無外部供電、放電中，電量 %s%%、電壓 %s µV（第 %s/%s 次）\n' "$cap" "$uv" "$low" "$confirm"
+    if [ "$low" -ge "$confirm" ]; then
+        printf 'm2c-battery-guard：電池即將耗盡，正常關機（插上 USB 線會自動開機）\n'
+        $poweroff_cmd || printf 'm2c-battery-guard：關機命令失敗\n'
+        exit 0
+    fi
+done

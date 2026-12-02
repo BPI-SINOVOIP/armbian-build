@@ -1,0 +1,4 @@
+# BPI-M2C vendor 5.4.180：核心不支援 zstd initramfs，固定 gzip（U-Boot 也只接受 gzip）。
+# SD 與 ext4 已內建；vendor 模組不進早期開機，避免 WCN／GPU 等驅動在 initramfs 階段探測。
+COMPRESS=gzip
+MODULES=list

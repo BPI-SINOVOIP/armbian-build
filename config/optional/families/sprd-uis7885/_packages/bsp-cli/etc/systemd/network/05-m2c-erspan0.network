@@ -1,0 +1,9 @@
+# vendor 核心內建 ip_gre，開機即有 erspan0（ether 型、名稱 e 開頭）。Armbian netplan 的 all-eth-interfaces（Name=e*）
+# 會拿它跑 DHCP，它永遠停在 configuring 又列入 RequiredForOnline，使 networkd 整體 offline：
+# systemd-timesyncd 因此不向 usb0 的 NTP 對時，Armbian 的 apt-daily-upgrade wait-online 也會逾時失敗。
+# 檔名排在 10-netplan-* 之前，networkd 取第一個符合的 .network。
+[Match]
+Name=erspan0
+
+[Link]
+Unmanaged=yes

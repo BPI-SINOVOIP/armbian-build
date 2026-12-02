@@ -1,0 +1,20 @@
+#!/bin/sh
+# BPI-M2C 桌面版（v19.3）：登入時依目前的輸出選桌布——7 吋屏（直式 800x1280）用直式桌布，其他（HDMI）用 1920x1080 橫式。
+# HDMI（DSI→LT8912B）與 7 吋屏在 X 都叫 DSI-1，xfce4-desktop 無法依輸出名稱分開設定；橫式桌布放大填滿直式屏會切掉兩側的 logo。
+# 由 /etc/xdg/autostart/m2c-wallpaper.desktop 執行；只改這個使用者的 xfconf（workspace0、1 的 last-image 與 image-style）。
+L=/usr/share/backgrounds/m2c/unisoc-bpi-1920x1080.png
+P=/usr/share/backgrounds/m2c/unisoc-bpi-800x1280.png
+command -v xfconf-query > /dev/null 2>&1 || exit 0
+size=$(xrandr --current 2> /dev/null | sed -n 's/^DSI-1 connected[^0-9]*\([0-9]*x[0-9]*\)+.*/\1/p' | head -n 1)
+case "$size" in
+800x1280) img=$P ;;
+*) img=$L ;;
+esac
+for ws in 0 1; do
+	b=/backdrop/screen0/monitorDSI-1/workspace$ws
+	xfconf-query -c xfce4-desktop -p "$b/last-image" -s "$img" 2> /dev/null ||
+		xfconf-query -c xfce4-desktop -p "$b/last-image" -n -t string -s "$img"
+	xfconf-query -c xfce4-desktop -p "$b/image-style" -s 5 2> /dev/null ||
+		xfconf-query -c xfce4-desktop -p "$b/image-style" -n -t int -s 5
+done
+exit 0

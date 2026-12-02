@@ -479,6 +479,12 @@ set_timezone_and_locales() {
 
 	TZDATA=$(echo "${RES}" | cut -d"," -f1)
 	CCODE=$(echo "${RES}" | cut -d"," -f3 | xargs)
+	# a refused lookup (e.g. {"success":false,"message":"Rate limit exceeded"}) has null fields: jq prints
+	# them as "null", which is not "not detected" to the tests below. Keep only a zone tzdata knows and a
+	# two-letter country code, otherwise the user is asked about a "null" timezone and every locale in
+	# /etc/locale.gen gets enabled and generated (an hour on a small board) with LANG left empty.
+	[[ -n "${TZDATA}" && "${TZDATA}" != */../* && -f "/usr/share/zoneinfo/${TZDATA}" ]] || TZDATA=""
+	[[ "${CCODE}" =~ ^[A-Z]{2}$ ]] || CCODE=""
 
 	unset response
 	while [[ ! "${response}" =~ ^(Y|y|N|n)$ ]]; do
@@ -496,6 +502,16 @@ set_timezone_and_locales() {
 	# change it only if we have a match and if we agree
 	if [[ "${response}" =~ ^(N|n)$ ]]; then
 		unset CCODE TZDATA
+	fi
+
+	# no country (location not detected, or not wanted) and nothing preset: keep the image's language and
+	# timezone rather than listing every supported locale (hundreds of lines on a console)
+	if [[ -z "${CCODE}" && -z "${PRESET_LOCALE}" && -z "${PRESET_TIMEZONE}" ]]; then
+		# a zone without a country code is still worth applying
+		[[ -n "${TZDATA}" ]] && timedatectl set-timezone "${TZDATA}"
+		echo -e "\nKeeping language $(sed -n 's/^LANG=//p' /etc/default/locale | tr -d '"' | grep . || echo C.UTF-8) and timezone $(readlink /etc/localtime | sed -n 's|.*/zoneinfo/||p' | grep . || echo UTC)."
+		echo -e "Change them later with armbian-config (or: sudo dpkg-reconfigure locales; sudo timedatectl set-timezone Area/City).\n"
+		return 0
 	fi
 
 	LOCALES=$(grep territory /usr/share/i18n/locales/* | grep _"$CCODE" | cut -d ":" -f 1 | cut -d "/" -f 6 |
@@ -528,6 +544,11 @@ set_timezone_and_locales() {
 		fi
 	else
 		LOCALES=$PRESET_LOCALE
+	fi
+	# never run the edits below with an empty locale: sed 's/# //' would enable every line of /etc/locale.gen
+	if [[ -z "${LOCALES}" ]]; then
+		LOCALES=$(sed -n 's/^LANG=//p' /etc/default/locale | tr -d '"')
+		LOCALES=${LOCALES:-C.UTF-8}
 	fi
 
 	if [[ "${LOCALES}" != *Skip* ]]; then

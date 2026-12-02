@@ -43,10 +43,13 @@ while read LINE; do
 	PARAM=${BASH_REMATCH[1]}
 	VALUE=${BASH_REMATCH[2]}
 
-	if [[ -z $PARAM || -z $VALUE ]]; then
+	if [[ -z $PARAM ]]; then
 		echo "Invalid state file, syntax error in configuration file "
 		exit 1
 	fi
+
+	# Empty values were written by older save scripts, nothing to restore
+	[[ -z $VALUE ]] && continue
 
 	# Ignore brightness=0 param, this will reset trigger to none
 	[[ $PARAM == "brightness" && $VALUE -eq 0 ]] && continue

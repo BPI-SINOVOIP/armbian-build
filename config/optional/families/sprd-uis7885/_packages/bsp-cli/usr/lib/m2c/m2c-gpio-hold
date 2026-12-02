@@ -1,0 +1,76 @@
+#!/usr/bin/python3
+"""m2c-gpio-hold <晶片標籤> <腳=值>...：以 GPIO 字元裝置 uAPI v1 把指定的腳設為輸出並占住，直到收到 SIGTERM／SIGINT。
+
+給 m2c-usba-host 在 libgpiod v2 的發行版（trixie 的 gpiod 2.x）使用：libgpiod v2 需要核心的 uAPI v2（Linux 5.10 起），
+原廠 5.4 核心只有 v1，v2 的 gpioset／gpioinfo 讀不到腳的資訊（Invalid argument）；核心也沒有開 GPIO sysfs。
+v1 的 ioctl（GPIO_GET_CHIPINFO_IOCTL、GPIO_GET_LINEHANDLE_IOCTL）自 4.8 起就有，這裡直接呼叫，不依賴 libgpiod。
+結束時關閉 line handle（等同 gpioset 結束）。晶片以標籤找（例如 64170000.gpio），不依賴 gpiochipN 的編號。
+"""
+import fcntl
+import glob
+import os
+import signal
+import struct
+import sys
+
+GPIO_GET_CHIPINFO_IOCTL = 0x8044B401  # _IOR(0xB4, 0x01, struct gpiochip_info)，68 bytes
+GPIO_GET_LINEHANDLE_IOCTL = 0xC16CB403  # _IOWR(0xB4, 0x03, struct gpiohandle_request)，364 bytes
+GPIOHANDLE_REQUEST_OUTPUT = 1 << 1
+HANDLES_MAX = 64
+# struct gpiohandle_request：lineoffsets[64]、flags、default_values[64]、consumer_label[32]、lines、fd
+REQUEST = struct.Struct('=64I I 64B 32s I i')
+
+
+def die(message):
+    print(f'm2c-gpio-hold：{message}', file=sys.stderr)
+    sys.exit(1)
+
+
+def open_chip(label):
+    for path in sorted(glob.glob('/dev/gpiochip*')):
+        fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+        info = bytearray(68)
+        try:
+            fcntl.ioctl(fd, GPIO_GET_CHIPINFO_IOCTL, info)
+        except OSError:
+            os.close(fd)
+            continue
+        if info[32:64].split(b'\0', 1)[0].decode(errors='replace') == label:
+            return fd
+        os.close(fd)
+    die(f'找不到標籤為 {label} 的 GPIO 晶片')
+
+
+def main():
+    if len(sys.argv) < 3:
+        die('用法：m2c-gpio-hold <晶片標籤> <腳=值>...')
+    offsets, values = [], []
+    for arg in sys.argv[2:]:
+        line, sep, value = arg.partition('=')
+        if not (sep and line.isdigit() and value in ('0', '1')):
+            die(f'參數不是 <腳=0|1>：{arg}')
+        offsets.append(int(line))
+        values.append(int(value))
+    if len(offsets) > HANDLES_MAX:
+        die('一次最多 64 支腳')
+    chip = open_chip(sys.argv[1])
+    request = bytearray(REQUEST.pack(*(offsets + [0] * (HANDLES_MAX - len(offsets))), GPIOHANDLE_REQUEST_OUTPUT,
+                                     *(values + [0] * (HANDLES_MAX - len(values))), b'm2c-gpio-hold',
+                                     len(offsets), 0))
+    try:
+        fcntl.ioctl(chip, GPIO_GET_LINEHANDLE_IOCTL, request)
+    except OSError as exc:
+        die(f'無法占住 {" ".join(sys.argv[2:])}：{exc.strerror}')
+    os.close(chip)
+    handle = REQUEST.unpack(bytes(request))[-1]
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+    try:
+        while True:
+            signal.pause()
+    finally:
+        os.close(handle)
+
+
+if __name__ == '__main__':
+    main()

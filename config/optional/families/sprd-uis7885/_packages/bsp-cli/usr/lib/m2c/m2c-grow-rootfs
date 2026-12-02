@@ -1,0 +1,71 @@
+#!/bin/sh
+# BPI-M2C 首次開機擴大 SD 根分割 p41。
+# Armbian 共用的 armbian-resize-filesystem 以 fdisk 刪除重建分割，在這張 41 項 vendor GPT 上會丟掉 p41 的
+# PARTUUID、名稱與型別（救援 initrd 與 armbianEnv.txt 的 m2c_partuuid 依賴），所以映像以 /root/.no_rootfs_resize
+# 停用它，改由本腳本處理：
+#   1. sfdisk 把備份 GPT 移到卡尾；
+#   2. sfdisk -N 41 只改 p41 的大小（起點、型別、PARTUUID、名稱不變），比照 Armbian 保留 1% 並對齊 16 MiB；
+#   3. 核對其餘分割項不變，以 BLKPG 通知核心後線上 resize2fs。
+# 只處理 SD 卡上的 p41，根檔案系統不在那裡（例如 eMMC）就不動作。2026-10-31 在主機以 v6 映像副本驗證：
+# 只有第 41 項的結束 LBA 改變，主備份 GPT 與 CRC 正確，開機鏈區域逐 byte 不變。
+set -eu
+done_flag=/var/lib/m2c/rootfs-grown
+work=/run/m2c-grow-rootfs
+
+say() { printf 'm2c-grow-rootfs：%s\n' "$*"; }
+stop() { say "$*" >&2; exit 1; }
+finish() { mkdir -p "${done_flag%/*}"; printf '%s\n' "$*" > "$done_flag"; say "$*"; exit 0; }
+
+root=$(findmnt -n -o SOURCE /)
+case "$root" in
+    /dev/mmcblk[0-9]p41) ;;
+    *) finish "根檔案系統是 $root，不是 SD p41，不擴大" ;;
+esac
+name=${root#/dev/}
+disk=${name%p41}
+[ "$(cat "/sys/block/$disk/device/type" 2>/dev/null)" = SD ] || finish "/dev/$disk 不是 SD 卡，不擴大"
+want=$(sed -n 's/^m2c_partuuid=//p' /boot/armbianEnv.txt)
+# 直接讀分割表（blkid -p），不經 udev 快取；改寫分割表後 lsblk 可能暫時讀不到。
+got=$(blkid -p -s PART_ENTRY_UUID -o value "$root")
+[ -n "$want" ] && [ "$got" = "$want" ] || stop "p41 PARTUUID $got 與 armbianEnv.txt 的 $want 不符，停止"
+
+mkdir -p "$work"
+sfdisk --dump "/dev/$disk" > "$work/before.dump"
+grep -qx 'label: gpt' "$work/before.dump" || stop "/dev/$disk 不是 GPT"
+[ "$(grep -c "^/dev/${disk}p[0-9]* :" "$work/before.dump")" = 41 ] || stop "分割數不是 41"
+# p41 必須是邏輯上最後一個分割，後面才有空間可以擴大。
+start=$(sed -n "s|^/dev/${name} : start= *\([0-9]*\),.*|\1|p" "$work/before.dump")
+size=$(sed -n "s|^/dev/${name} : start= *[0-9]*, size= *\([0-9]*\),.*|\1|p" "$work/before.dump")
+[ -n "$start" ] && [ -n "$size" ] || stop "讀不到 p41 起點與大小"
+sed -n "s|^/dev/${disk}p[0-9]* : start= *\([0-9]*\), size= *\([0-9]*\),.*|\1 \2|p" "$work/before.dump" |
+    while read -r s n; do [ $((s + n)) -le $((start + size)) ] || exit 1; done || stop "p41 後面還有分割，不擴大"
+
+capacity=$(blockdev --getsz "/dev/$disk")
+last=$((capacity * 99 / 100))
+last=$((last - last % 32768 - 1))
+# 分割表已到位（例如上次在 resize2fs 前中斷）時只補做核心通知與 resize2fs；兩者都可重複執行。
+if [ "$last" -gt $((start + size - 1)) ]; then
+    say "/dev/$disk：p41 $start+$size → 結束於 $last（卡 $capacity sectors）"
+    sfdisk -q --no-reread --no-tell-kernel --relocate gpt-bak-std "/dev/$disk"
+    echo "$start,$((last - start + 1))" | sfdisk -q --no-reread --no-tell-kernel -N 41 "/dev/$disk"
+    sfdisk --dump "/dev/$disk" > "$work/after.dump"
+    # 除了 last-lba 與 p41 的 size（含 sfdisk 的對齊空白），分割表不得有任何變動。
+    filter() { sed -e '/^last-lba:/d' -e "s|^\(/dev/${name} : start= *[0-9]*, size=\) *[0-9]*|\1N|" "$1"; }
+    filter "$work/before.dump" > "$work/before.cmp"
+    filter "$work/after.dump" > "$work/after.cmp"
+    [ "$(sha256sum < "$work/before.cmp")" = "$(sha256sum < "$work/after.cmp")" ] || stop "改寫後分割表有非預期差異，見 $work"
+    size=$((last - start + 1))
+fi
+# sfdisk 每次寫完關檔，udev 都會處理整顆卡的 change 事件；新版 systemd-udevd（Fedora 45 的 261）在分割使用中時會自己逐一
+# 以 BLKPG 調整分割，和這裡的 partx 互相蓋掉（2026-11-17 多發行版第七輪 fedora-cli 首次開機實測：partx 成功但 p41 仍是舊大小）。
+# 先等 udev 處理完再通知核心，沒更新就重試，partx 不行再用 resizepart（同樣是 BLKPG）。
+for i in 1 2 3 4 5; do
+    if command -v udevadm > /dev/null; then udevadm settle -t 10 2> /dev/null || true; fi
+    partx -u --nr 41 "/dev/$disk" 2> /dev/null || resizepart "/dev/$disk" 41 "$size" 2> /dev/null || true
+    [ "$(cat "/sys/class/block/$name/size")" = "$size" ] && break
+    say "核心的 p41 大小還沒更新（第 $i 次），等 2 秒重試"
+    sleep 2
+done
+[ "$(cat "/sys/class/block/$name/size")" = "$size" ] || stop "核心的 p41 大小與分割表不符"
+resize2fs "$root"
+finish "完成：p41 $size sectors，$(df -h --output=size / | tail -1 | tr -d ' ')"

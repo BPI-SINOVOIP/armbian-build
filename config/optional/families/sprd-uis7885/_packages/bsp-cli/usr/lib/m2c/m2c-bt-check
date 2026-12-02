@@ -1,0 +1,38 @@
+#!/bin/sh
+# BPI-M2C：hciattach_sprd 接上 hci0 之後，確認 bluetoothd 把控制器設定完整（v22，2026-11-19；m2c-bt-check.service，由 m2c-bt.service 帶起）。
+# 5.4 核心的 hci_ldisc：hci_uart_set_proto() 先 hci_register_dev() 才設 HCI_UART_PROTO_READY；註冊後核心立刻排程的 power on
+# 偶爾搶在前面送 HCI 命令 →「sending frame failed (-49)」（EUNATCH）、「command 0x1003 tx timeout」。bluetoothd 這時對新控制器
+# 做的初始設定（SSP、LE、Secure Connections）跟著失敗：控制器雖然 UP，current settings 只剩 powered bondable br/edr，
+# 掃描被拒（btmgmt find：status 0x0b Rejected）（約 20 多次開機遇到 1 次）。
+# 重啟 bluetoothd 會重新初始化控制器，設定恢復、掃描正常（板上實測 13 筆）；只對控制器重開電不夠。
+# 這裡等 bluetoothd 在跑、hci0 上電（各最多 30 秒；一直沒上電就當成使用者關掉，不動），上電後最多 10 秒看 current settings
+# 有沒有 supported 裡的 le 與 ssp；缺了才重啟 bluetoothd，最多兩次。沒有 btmgmt（沒裝 bluez）就直接結束。
+# m2c-bt-check.service 不能排在 bluetooth.service 之後：在自己啟動中重啟被 After= 的單元，restart 工作會等自己結束（實測卡到逾時）。
+command -v btmgmt > /dev/null 2>&1 || exit 0
+# btmgmt 的標準輸入是 /dev/null（systemd 服務的預設）時什麼都不做、一直掛著（加 --timeout 也一樣；板上實測），
+# 所以經 script 給它一個 pty（util-linux，各發行版都有）；輸出會帶 CR。
+st() { timeout 10 script -qec "btmgmt info" /dev/null < /dev/null 2> /dev/null | tr -d '\r' | sed 's/\x1b\[[0-9;]*m//g' | sed -n "s/^[[:space:]]*$1 settings: //p" | head -1; }
+has() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
+powered() { has "$(st current)" powered; }
+complete() {
+	cur=$(st current) sup=$(st supported)
+	for f in le ssp; do
+		has "$sup" $f && ! has "$cur" $f && return 1
+	done
+	return 0
+}
+wait_for() { i=0; while [ $i -lt "$2" ]; do $1 && return 0; sleep 1; i=$((i + 1)); done; return 1; }
+bt_active() { systemctl -q is-active bluetooth.service; }
+wait_for bt_active 30 || exit 0
+wait_for powered 30 || exit 0
+wait_for complete 10 && exit 0
+for try in 1 2; do
+	echo "藍牙控制器設定不完整（current settings：$(st current)），重啟 bluetoothd（第 $try 次）"
+	timeout 60 systemctl restart bluetooth.service
+	if wait_for bt_active 15 && wait_for powered 15 && wait_for complete 10; then
+		echo "藍牙控制器設定已恢復（current settings：$(st current)）"
+		exit 0
+	fi
+done
+echo "藍牙控制器設定仍不完整（current settings：$(st current)）"
+exit 0

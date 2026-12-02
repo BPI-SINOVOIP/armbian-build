@@ -1,0 +1,113 @@
+#!/bin/sh
+# m2c-emmc-guard — BPI-M2C：保護板上 eMMC 的出廠資料（NV、校準、授權、分區表、開機鏈）不被誤寫。
+#
+# 板上 eMMC 出廠就有這塊板子自己的 NV（IMEI、授權、射頻校準、產線資料），蓋掉就無法復原。本程式把 eMMC 設成唯讀：
+#   - 整顆裝置（/dev/mmcblkN）：擋住 dd、Etcher、fdisk／sgdisk／parted 等寫分區表或整顆寫入；
+#   - boot0／boot1（SPL）：force_ro；
+#   - 每個分割：預設唯讀，只有下面「可寫清單」例外。
+# 可寫清單：nr_runtimenv1、nr_runtimenv2（modem 執行時 NV，modem 服務要寫）、userdata（使用者空間；系統裝在 eMMC 時就是根目錄）。
+# 唯讀是核心的區塊裝置旗標（BLKROSET），重開機後由本程式（udev／開機服務）重新設定。
+# 要把系統裝到 eMMC 請用 m2c-emmc-install：它只解鎖允許的分割、先備份 NV、寫完核對 NV 沒變，再重新上鎖。
+#
+# 用法：m2c-emmc-guard apply          找出 eMMC 並全部上鎖（開機服務用）
+#       m2c-emmc-guard device <名稱>  處理單一區塊裝置（udev 用，例如 mmcblk0p22）
+#       m2c-emmc-guard status         列出每個分割的名稱與唯讀狀態
+#       m2c-emmc-guard unlock <分割名稱>…   暫時解鎖（只給 m2c-emmc-install；受保護的 NV 分割一律拒絕）
+#       m2c-emmc-guard lock           重新上鎖（同 apply）
+set -u
+# udev 執行 RUN 時的 PATH 可能沒有 /usr/sbin（Rocky 9 實測 blockdev: command not found），自己補齊
+PATH=/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}; export PATH
+VERSION=1.0.1
+RW_ALLOW="nr_runtimenv1 nr_runtimenv2 userdata"
+# 絕對不解鎖（NV、校準、授權、產線資料）：unlock 也拒絕
+NEVER="miscdata miscdata_bak prodnv nr_fixnv1 nr_fixnv2 nr_deltanv"
+# m2c-emmc-install 可解鎖的（開機鏈與 logo；原廠 Yocto 的系統分割；userdata 本來就可寫）
+INSTALL_OK="sml trustos teecfg uboot sml_bak trustos_bak teecfg_bak uboot_bak logo fbootlogo boot dtb dtbo system recovery_dtb recovery recovery_system"
+
+log() { if command -v logger > /dev/null 2>&1; then logger -t m2c-emmc-guard -- "$*"; fi; [ -t 2 ] && echo "m2c-emmc-guard: $*" >&2; return 0; }
+die() { echo "m2c-emmc-guard: $*" >&2; exit 1; }
+in_list() { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
+
+# eMMC 的整顆裝置名（mmcblkN，裝置類型 MMC；SD 卡是 SD）
+emmc_disk() {
+	for b in /sys/block/mmcblk[0-9]*; do
+		[ -e "$b/device/type" ] || continue
+		case ${b##*/} in *boot[0-9] | *rpmb) continue ;; esac
+		[ "$(cat "$b/device/type" 2> /dev/null)" = MMC ] && { echo "${b##*/}"; return 0; }
+	done
+	return 1
+}
+partname() { sed -n 's/^PARTNAME=//p' "/sys/class/block/$1/uevent" 2> /dev/null; }
+is_ro() { [ "$(cat "/sys/class/block/$1/ro" 2> /dev/null)" = 1 ]; }
+set_ro() {  # <裝置名> <1|0>：開機或分區表重讀時裝置偶爾還沒好，失敗就再試（最多 5 次），最後一次的錯誤寫進 log
+	i=0
+	while :; do
+		if [ "$2" = 1 ]; then is_ro "$1" && return 0; e=$(blockdev --setro "/dev/$1" 2>&1) && return 0
+		else is_ro "$1" || return 0; e=$(blockdev --setrw "/dev/$1" 2>&1) && return 0; fi
+		i=$((i + 1)); [ $i -ge 5 ] && { SET_RO_ERR=$e; return 1; }
+		sleep 1
+	done
+}
+
+# 單一裝置：整顆→唯讀；boot0/1→force_ro；分割→可寫清單以外唯讀、可寫清單設回可寫
+# （核心 5.4 重讀分區表時新分割沿用整顆的唯讀狀態，可寫清單的分割要主動設回可寫，否則 modem 寫不了執行時 NV）
+device() {
+	d=$1; disk=$(emmc_disk) || return 0
+	case $d in
+		"$disk") set_ro "$d" 1 || log "無法把 /dev/$d 設唯讀：${SET_RO_ERR:-}" ;;
+		"$disk"boot[0-9]) [ -w "/sys/block/$d/force_ro" ] && echo 1 > "/sys/block/$d/force_ro" ;;
+		"$disk"p[0-9]*)
+			n=$(partname "$d")
+			if [ -n "$n" ] && in_list "$n" "$RW_ALLOW"; then set_ro "$d" 0 || log "無法把 /dev/$d（$n）設回可寫：${SET_RO_ERR:-}"
+			else set_ro "$d" 1 || log "無法把 /dev/$d（${n:-無名稱}）設唯讀：${SET_RO_ERR:-}"; fi ;;
+	esac
+	return 0
+}
+
+apply() {
+	disk=$(emmc_disk) || { log "沒有 eMMC"; return 0; }
+	device "$disk"
+	for b in /sys/block/"$disk"boot[0-9]; do [ -e "$b" ] && device "${b##*/}"; done
+	for p in /sys/class/block/"$disk"p[0-9]*; do [ -e "$p" ] && device "${p##*/}"; done
+	n=0; t=0
+	for p in /sys/class/block/"$disk" /sys/class/block/"$disk"p[0-9]*; do t=$((t + 1)); is_ro "${p##*/}" && n=$((n + 1)); done
+	log "/dev/$disk：唯讀 $n／$t（可寫：$RW_ALLOW）"
+}
+
+status() {
+	disk=$(emmc_disk) || { echo "沒有 eMMC"; return 0; }
+	printf '%-14s %-16s %s\n' 裝置 名稱 狀態
+	printf '%-14s %-16s %s\n' "$disk" "（整顆）" "$(is_ro "$disk" && echo 唯讀 || echo 可寫)"
+	for b in /sys/block/"$disk"boot[0-9]; do [ -e "$b" ] && printf '%-14s %-16s %s\n' "${b##*/}" "（SPL）" "$([ "$(cat "$b/force_ro")" = 1 ] && echo 唯讀 || echo 可寫)"; done
+	i=1
+	while [ -e "/sys/class/block/${disk}p$i" ]; do
+		p=${disk}p$i; i=$((i + 1)); n=$(partname "$p")
+		s=$(is_ro "$p" && echo 唯讀 || echo 可寫)
+		in_list "$n" "$NEVER" && s="$s（NV／校準，永遠不寫）"
+		printf '%-14s %-16s %s\n' "$p" "$n" "$s"
+	done
+}
+
+unlock() {
+	disk=$(emmc_disk) || die "沒有 eMMC"
+	for want in "$@"; do
+		in_list "$want" "$NEVER" && die "$want 是 NV／校準分割，不能解鎖"
+		in_list "$want" "$INSTALL_OK" || in_list "$want" "$RW_ALLOW" || die "$want 不在可解鎖清單（$INSTALL_OK）"
+		found=
+		for p in /sys/class/block/"$disk"p[0-9]*; do
+			[ "$(partname "${p##*/}")" = "$want" ] || continue
+			set_ro "${p##*/}" 0 || die "無法解鎖 $want"
+			found=1; log "暫時解鎖 $want（/dev/${p##*/}）"
+		done
+		[ -n "$found" ] || die "eMMC 沒有 $want 分割"
+	done
+}
+
+[ "$(id -u)" = 0 ] || [ "${1:-}" = status ] || die "要用 root 執行"
+case ${1:-} in
+	apply | lock) apply ;;
+	device) [ -n "${2:-}" ] || die "device 要給裝置名稱"; device "${2#/dev/}" ;;
+	status) status ;;
+	unlock) shift; [ $# -gt 0 ] || die "unlock 要給分割名稱"; unlock "$@" ;;
+	*) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

@@ -1,0 +1,3 @@
+# M2C（2026-11-16）：展銳 IPA（sipa）的 sipa_dummy*／sipa_usb* 是 modem 資料路徑的虛擬網卡，沒有對外連線。
+# NetworkManager 會對 sipa_dummy0 跑 DHCP（等 45 秒），開機的 startup complete 延後，NetworkManager-wait-online 失敗（Rocky 實測）。
+SUBSYSTEM=="net", KERNEL=="sipa_*", ENV{NM_UNMANAGED}="1"

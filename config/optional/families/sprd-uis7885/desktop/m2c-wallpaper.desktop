@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=BPI-M2C wallpaper
+Comment=Pick the portrait wallpaper on the 7-inch LCD, the landscape one on HDMI
+Exec=/usr/lib/m2c/m2c-wallpaper
+OnlyShowIn=XFCE;
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

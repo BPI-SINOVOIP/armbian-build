@@ -1,0 +1,13 @@
+[Unit]
+Description=BPI-M2C Wi-Fi／藍牙（UMW2652）驅動載入
+Documentation=file:///usr/lib/m2c/m2c-wcn
+After=multi-user.target
+
+[Service]
+# simple：上電前的等待不擋開機完成；載入完成後保持 active
+Type=simple
+RemainAfterExit=yes
+ExecStart=/usr/lib/m2c/m2c-wcn
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,23 @@
+[Unit]
+Description=BPI-M2C 4 個 USB-A（開機初期分段上電 Hub 與 5V，UVLO 分級防迴圈）
+Documentation=file:///usr/lib/m2c/m2c-usba-host
+# v19 第五輪：root 可寫（防迴圈標記）後立刻上電，鍵盤滑鼠在 tty1 首次提示出現前已列舉；不再等 multi-user.target＋30 秒。
+# 排在 udev coldplug 與模組載入之前，5V 穩定後才 ready（Type=notify），上電湧浪不疊在開機最忙的那一段。
+# 關機時 ExecStop 清除防迴圈標記（正常關機不算上電失敗）。
+DefaultDependencies=no
+After=systemd-remount-fs.service
+Before=sysinit.target systemd-udev-trigger.service systemd-modules-load.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=notify
+# 可選的設定（例如 M2C_UA_IDLE_MAXLAT=0 不停用 cpuidle 的 cluster-pd）
+EnvironmentFile=-/etc/default/m2c-usba-host
+NotifyAccess=all
+TimeoutStartSec=15
+ExecStart=/usr/lib/m2c/m2c-usba-host start
+ExecStop=/usr/lib/m2c/m2c-usba-host stop
+SuccessExitStatus=143
+
+[Install]
+WantedBy=sysinit.target

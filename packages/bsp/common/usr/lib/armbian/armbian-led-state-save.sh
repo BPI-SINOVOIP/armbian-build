@@ -54,6 +54,10 @@ function store_led() {
 		# suppose it contains binary and skip it
 		[[ "$VALUE" =~ [[:cntrl:]] ]] && continue
 
+		# Empty values (e.g. pattern/hw_pattern of the pattern trigger) can't be
+		# restored, skip them
+		[[ -z "$VALUE" ]] && continue
+
 		echo "$PARAM=$VALUE" >> $DESTINATION
 
 	done

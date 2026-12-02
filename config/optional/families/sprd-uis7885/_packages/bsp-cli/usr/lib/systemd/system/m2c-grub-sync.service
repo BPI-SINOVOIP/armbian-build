@@ -1,0 +1,15 @@
+[Unit]
+Description=BPI-M2C Armbian GRUB 版：依 armbianEnv.txt 更新 GRUB 選單（傳統 boot.scr 版不執行）
+Documentation=file:///usr/lib/m2c/m2c-grub-sync
+ConditionPathExists=/EFI/BOOT/BOOTAA64.EFI
+After=local-fs.target
+
+[Service]
+# 開機時同步（卡片在別台機器改過 armbianEnv.txt）；關機／重開時再同步一次，這次開機中改的設定下次開機就生效（同傳統 boot.scr 版）
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/m2c/m2c-grub-sync
+ExecStop=/usr/lib/m2c/m2c-grub-sync
+
+[Install]
+WantedBy=multi-user.target

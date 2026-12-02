@@ -1,0 +1,37 @@
+#!/bin/sh
+# 產生 /boot/m2c-boot.env：U-Boot boot.scr 只匯入這些欄位，依長度（與選用的 SHA256）核對後才 booti。
+# initrd 為 initramfs-tools 產物；rescue 為 M2C BusyBox 外部 initrd。缺 initramfs-tools 產物時只列 rescue。
+# 只讀 /boot 內實體檔；任何缺檔、符號連結或寫入失敗都保留舊檔並以非零結束。
+set -eu
+ver=${1:-5.4.180}
+case "$ver" in ''|*[!0-9A-Za-z.+_-]*) echo "m2c-update-boot-env：核心版本格式不符" >&2; exit 1 ;; esac
+boot=${M2C_BOOT_DIR:-/boot}
+kernel=vmlinuz-$ver
+initrd=initrd.img-$ver
+rescue=m2c-initrd.img-$ver
+fdt=dtb-$ver/sprd/m2c-0922.dtb
+regular() { [ -f "$boot/$1" ] && [ ! -L "$boot/$1" ]; }
+for f in "$kernel" "$rescue" "$fdt"; do
+    regular "$f" || { echo "m2c-update-boot-env：缺少實體檔 $boot/$f" >&2; exit 1; }
+done
+hexsize() { printf '0x%x' "$(stat -c %s "$boot/$1")"; }
+digest() { sha256sum "$boot/$1" | cut -d' ' -f1; }
+entry() {
+    echo "m2c_$1=$2"
+    echo "m2c_$1_bytes=$(hexsize "$2")"
+    echo "m2c_$1_sha256=$(digest "$2")"
+}
+tmp=$(mktemp "$boot/.m2c-boot.env.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+{
+    echo "# 由 m2c-update-boot-env 產生；請勿手改。核心 $ver"
+    entry kernel "$kernel"
+    entry fdt "$fdt"
+    entry rescue "$rescue"
+    if regular "$initrd"; then entry initrd "$initrd"; fi
+} > "$tmp"
+chmod 0644 "$tmp"
+sync "$tmp" 2>/dev/null || sync
+mv -f "$tmp" "$boot/m2c-boot.env"
+trap - EXIT
+sync

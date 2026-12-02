@@ -1,0 +1,278 @@
+#!/bin/sh
+# BPI-M2C 4 個 USB-A 上電（原理圖 H26001 Rev T00 p17、p33、p34）。
+#   HUB_LDO_EN＝ap_gpio 41＋186：GL852G Hub 的 3.3V LDO（U8305）與 VCC_VSYS_PWR 升壓（U8304）。H26001 版主板兩支都接、
+#     新版主板（v10 原理圖）只接 186：兩支一起拉高（同一條線、同電位；新板 41 沒接），同一個映像兩種板子都能用（2026-12-02）
+#   USB_HOST_SW1＝ap_gpio 188：DIO5000 把 SoC 唯一一組 USB2 從 Type-C 切到 Hub
+#   USBA_5V_EN＝ap_gpio 146：4 個口的 5V（TPS61230，VBAT 升壓；各口 FPF2165 的 ON 由這路 5V 分壓直接拉高）
+# 核心 m2c9 的 DTB 已把 DWC3 固定為主機、把 Hub 的 TEST/SCL（SoC SCL2）拉低；這裡只在 usb3 沒有 extcon（主機 DTB）時動作，
+# 有 extcon（舊 DTB、USB NCM 模式）時直接結束，不碰這三支腳。
+#
+# v19 第五輪（2026-11-12，使用者要求：核心開完機 USB 鍵盤滑鼠就要能用，不能再有約 30 秒的空窗）：
+# 以前在 multi-user.target 之後再等 30 秒才上電，避開開機尖峰；UVLO 後下次開機整個不上電，客戶看到畫面卻不能操作。
+# 現在由 sysinit 前的早期服務在 root 可寫後立刻上電（約核心啟動後 8 秒，比 tty1 的提示早），並分級防迴圈：
+#   1. 分段：先開 Hub LDO 與 USB2 切換（負載小），0.5 秒後才開 5V；開 5V 的前後 M2C_UA_CPUCAP 秒把 CPU 上限壓到最低頻率，
+#      不讓升壓器與各口電容的充電電流疊在開機的 CPU 尖峰上（三路都從 VBAT 取電，供電路徑有壓降時會 UVLO）。
+#      服務是 Type=notify，排在 udev coldplug 與模組載入之前：早期上電完成、5V 穩定後才 systemd-notify --ready，
+#      開機最忙的那一段（udev 觸發、載模組、平行啟動服務）才開始，上電湧浪不和它疊在一起（開機約多 3 秒）。
+#      延後上電與不上電時立刻 ready，不拖開機。
+#      早期上電另把每個 cpufreq policy 的上限壓在 M2C_UA_BOOTCAP（預設 1228800 kHz）直到 multi-user.target 後
+#      M2C_UA_BOOTCAP_HOLD 秒（預設 10）：供電路徑內阻大（例如電池座約 0.8 Ω）時 8 核滿載就會 UVLO，開機尖峰＋USB-A 負載
+#      也會；壓住開機期間的 CPU 尖峰，讓總負載不超過供電能力（M2C_UA_BOOTCAP=0 不壓）。
+#      首次開機（/root/.not_logged_in_yet 還在）則壓到 Armbian 首次設定完成為止：首次設定的 locale-gen 等重負載在供電較弱時
+#      會 UVLO，只影響第一次設定的速度。
+#   2. 上電前寫標記 $M（內容含模式）；穩定 M2C_UA_STABLE 秒或正常關機（ExecStop＝本程式 stop）就移除。
+#      開機時標記還在＝上次上電後沒撐住也不是正常關機（UVLO、當機），連續失敗次數 $F 加一：
+#        0 次：早期上電（early）；
+#        1 次：延後上電（late）：等 multi-user.target、CPU 使用率穩定（最多 M2C_UA_DELAY 秒）才上電，避開開機負載；
+#        2 次以上：先不上電（off），這次開機撐過 M2C_UA_STABLE 秒後失敗次數改回 1，接著在同一次開機重試上電（retry，
+#          同延後上電）。重試又沒撐住，下次開機又是先不上電、穩定後重試：每次上電嘗試前都已穩定運作 M2C_UA_STABLE 秒，
+#          不會連續 UVLO 開機迴圈；最壞約 M2C_UA_STABLE 秒後鍵盤可用，不會整次開機都沒有 USB-A（客戶只接 HDMI＋鍵盤時
+#          那樣就只能拔電）。
+#      上電後穩定（或正常關機）就把失敗次數歸零，下次回到早期上電。
+#   noble 桌面版（不接串口）實測：首次設定一結束就放開 CPU 上限，桌面啟動在全速下疊上 USB-A
+#   而 UVLO；下次延後上電時桌面自動登入正忙（延後上電沒壓 CPU）又 UVLO；第三次開機整次不上電，鍵盤沒電。改成：
+#   每種上電都壓開機期間的 CPU 上限，等首次設定完成、CPU 使用率連續兩段 M2C_UA_SETTLE_WIN 秒都不超過
+#   M2C_UA_SETTLE_BUSY%（最多 M2C_UA_SETTLE_MAX 秒）才還原；不上電改成穩定後同一次開機重試。
+#   CPU 使用率看 /proc/stat（iowait 算閒置）：這個核心有常駐 D 狀態的 kthread，閒置時 loadavg 也有 10 以上，不能用。
+#   4. 上電期間停用 exit latency ≥ M2C_UA_IDLE_MAXLAT µs（預設 10000）的 cpuidle 狀態（本板是 cluster-pd，20 ms），停止時還原：
+#      cluster 斷電時 xHCI 的週期傳輸停住，USB 鍵盤滑鼠的報告延遲最多約 200 ms，裝置端報告被蓋掉而掉鍵（實測輸入 IP 位址時會掉字；板上 evdev：每鍵按住 54 ms 時 61 鍵掉 2、按住時間 2～170 ms，
+#      停用 cluster-pd 後 61 鍵全到、53.8～56 ms；PM QoS cpu_dma_latency 只能減少、不能完全擋住進入 cluster-pd）。
+#      代價是閒置時 cluster 不斷電（耗電未量測）；/etc/default/m2c-usba-host 設 M2C_UA_IDLE_MAXLAT=0 可關掉這項。
+#   3. 狀態一行英文寫到 /run/m2c/usba-status，tty 登入時由 /etc/profile.d/00-m2c-console.sh 顯示（console 字型沒有中文字形）。
+# 占住腳的程序：libgpiod v1（noble、bookworm、jammy 的 gpiod 1.6）以 gpioset --mode=signal；v2（trixie）需要核心 GPIO uAPI v2
+# （5.10 起），原廠 5.4 只有 v1，改用 BSP 的 m2c-gpio-hold（直接以 uAPI v1 ioctl 占住）。都留著直到服務停止。
+# 占住的程序沒有留著（參數錯、腳被占用）就當作上電失敗：移除標記、以非零結束，不宣稱已穩定。
+# 用法：m2c-usba-host [start|stop]（systemd 的 ExecStart／ExecStop）
+set -u
+U=${M2C_UA_USB3:-/proc/device-tree/soc/ipa-apb/usb3@25100000}
+M=${M2C_UA_MARK:-/var/lib/m2c/usba-power-attempt}
+F=${M2C_UA_FAILS:-/var/lib/m2c/usba-power-fails}
+ST=${M2C_UA_STATUS:-/run/m2c/usba-status}
+CHIP=${M2C_UA_CHIP:-64170000.gpio}
+GPIOSET=${M2C_UA_GPIOSET:-gpioset}
+HOLD=${M2C_UA_HOLD:-/usr/lib/m2c/m2c-gpio-hold}
+CPUF=${M2C_UA_CPUFREQ:-/sys/devices/system/cpu/cpufreq}
+IDLE=${M2C_UA_CPUIDLE:-/sys/devices/system/cpu}
+STAT=${M2C_UA_STAT:-/proc/stat}
+RD=$(dirname "$ST")
+say() { printf 'm2c-usba-host：%s\n' "$*"; }
+up() { cut -d' ' -f1 /proc/uptime; }
+status() { mkdir -p "$(dirname "$ST")" && printf '%s\n' "$*" > "$ST"; }
+fails() { f=$(cat "$F" 2> /dev/null || echo 0); case $f in '' | *[!0-9]*) f=0 ;; esac; echo "$f"; }
+setfails() { mkdir -p "$(dirname "$F")" && echo "$1" > "$F" && sync; }
+mark() { mkdir -p "$(dirname "$M")" && echo "mode=$1 $(date -Is) boot $(cat /proc/sys/kernel/random/boot_id 2> /dev/null)" > "$M" && sync; }
+wait_mu() {
+	i=0
+	while [ "$(systemctl is-active multi-user.target 2> /dev/null)" != active ] && [ $i -lt "${M2C_UA_WAIT:-180}" ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+}
+# 等 CPU 使用率穩定：連續兩段 M2C_UA_SETTLE_WIN 秒都不超過 M2C_UA_SETTLE_BUSY%，最多 $1 秒
+cpustat() { awk '$1 == "cpu" { t = 0; for (i = 2; i <= 9; i++) t += $i; print t, $5 + $6; exit }' "$STAT"; }
+settle_cpu() {
+	end=$(awk -v u="$(up)" -v m="$1" 'BEGIN { printf "%.2f\n", u + m }') ok=0 pct=
+	a=$(cpustat)
+	while awk -v u="$(up)" -v e="$end" 'BEGIN { exit !(u < e) }'; do
+		sleep "${M2C_UA_SETTLE_WIN:-3}"
+		b=$(cpustat)
+		pct=$(echo "$a $b" | awk '{ dt = $3 - $1; di = $4 - $2; print (dt > 0) ? int(100 * (dt - di) / dt) : 0 }')
+		a=$b
+		if [ "$pct" -le "${M2C_UA_SETTLE_BUSY:-25}" ]; then ok=$((ok + 1)); else ok=0; fi
+		if [ $ok -ge 2 ]; then
+			say "CPU 使用率已穩定（最近兩段都 ≤ ${M2C_UA_SETTLE_BUSY:-25}%），uptime $(up) 秒"
+			return 0
+		fi
+	done
+	say "等 CPU 使用率穩定超過 $1 秒（最後一段 ${pct:-?}%），不再等，uptime $(up) 秒"
+}
+# systemd（Type=notify）：放行後面的開機；不是由 systemd 啟動（沒有 NOTIFY_SOCKET）時什麼都不做
+ready() { [ -n "${NOTIFY_SOCKET:-}" ] && systemd-notify --ready 2> /dev/null; return 0; }
+# 這次開機沒出事（穩定或正常關機）：上電過就歸零；沒上電（off）就改回 1，下次試延後上電
+settle() {
+	[ -e "$M" ] || return 0
+	case $(sed -n 's/^mode=\([a-z]*\).*/\1/p' "$M") in
+		off) setfails 1 ;;
+		# 其餘（early、late、retry）：上電後穩定
+		*) setfails 0 ;;
+	esac
+	rm -f "$M"
+	sync
+}
+
+# 停用 exit latency ≥ M2C_UA_IDLE_MAXLAT µs 的 cpuidle 狀態（見開頭第 4 點）；只記錄、還原原本啟用而由這裡停用的
+IDLEREC=$RD/usba-cpuidle-disabled
+noidle() {
+	[ "${M2C_UA_IDLE_MAXLAT:-10000}" != 0 ] || return 0
+	mkdir -p "$RD" && : > "$IDLEREC"
+	for s in "$IDLE"/cpu[0-9]*/cpuidle/state[0-9]*; do
+		if [ ! -r "$s/latency" ] || [ ! -w "$s/disable" ]; then continue; fi
+		if [ "$(cat "$s/latency")" -lt "${M2C_UA_IDLE_MAXLAT:-10000}" ] || [ "$(cat "$s/disable")" != 0 ]; then continue; fi
+		echo 1 > "$s/disable" && echo "$s" >> "$IDLEREC"
+	done
+	if [ -s "$IDLEREC" ]; then
+		say "停用 exit latency ≥ ${M2C_UA_IDLE_MAXLAT:-10000} µs 的 cpuidle 狀態（$(while read -r s; do cat "$s/name"; done < "$IDLEREC" | sort -u | tr '\n' ' ')共 $(wc -l < "$IDLEREC") 個），USB 鍵盤滑鼠的報告不再延遲"
+	fi
+}
+reidle() {
+	[ -s "$IDLEREC" ] || return 0
+	while read -r s; do echo 0 > "$s/disable"; done < "$IDLEREC"
+	say "還原 $(wc -l < "$IDLEREC") 個 cpuidle 狀態"
+	rm -f "$IDLEREC"
+}
+
+if [ "${1:-start}" = stop ]; then
+	settle
+	reidle
+	say "服務停止（關機、重開，或不上電的穩定等待結束），清除防迴圈標記"
+	exit 0
+fi
+
+if [ -e "$U/extcon" ]; then
+	say "usb3 有 extcon（USB NCM 模式的 DTB），不動作"
+	ready
+	exit 0
+fi
+# 2026-11-15：根目錄在 USB 碟（或從救援系統來）時，M2C initrd（m2c-usb）在掛根目錄前就上電，三支腳以 sysfs 占住到關機
+# （展銳 GPIO 釋放會停用輸出，不能放）。這時不重複上電（gpioset 也拿不到腳）、不寫防迴圈標記；只停用 cluster-pd（掉鍵）。
+if [ -e /run/m2c/usba-initrd ]; then
+	say "USB-A 已由 initrd 上電（$(cat /run/m2c/usba-initrd)），腳由 sysfs 占住，不重複上電"
+	status "USB-A: ON (powered by the M2C initrd before mounting the root filesystem)"
+	noidle
+	ready
+	exit 0
+fi
+n=$(fails)
+if [ -e "$M" ]; then
+	n=$((n + 1))
+	say "上次上電後沒有穩定運作也不是正常關機（$(tr '\n' ' ' < "$M")），連續失敗 $n 次"
+	setfails "$n"
+	rm -f "$M"
+fi
+case $n in
+	0) mode=early ;;
+	1) mode=late ;;
+	*) mode=off ;;
+esac
+mark $mode
+
+if [ $mode != early ]; then
+	ready
+fi
+if [ $mode = off ]; then
+	say "連續 $n 次上電後沒撐住，先不上電；這次開機穩定 ${M2C_UA_STABLE:-120} 秒後重試上電"
+	status "USB-A: OFF for ${M2C_UA_STABLE:-120}s after $n power failures (check the power supply); then it retries."
+	sleep "${M2C_UA_STABLE:-120}"
+	settle
+	say "沒有 USB-A 的這次開機已穩定，同一次開機重試上電"
+	mode=retry
+	mark $mode
+fi
+
+case $($GPIOSET --version 2> /dev/null | head -1) in
+	*" v1."*) v2=0 ;;
+	*) v2=1 ;;
+esac
+# 背景執行占住腳的程序；1 秒內（M2C_UA_HOLDCHK）還在才算成功
+hold() {
+	if [ $v2 = 1 ]; then
+		$HOLD "$CHIP" "$@" &
+	else
+		$GPIOSET --mode=signal "$CHIP" "$@" &
+	fi
+	pid=$!
+	sleep "${M2C_UA_HOLDCHK:-0.3}"
+	kill -0 "$pid" 2> /dev/null && return 0
+	say "占住 $* 的程序沒有留著（libgpiod v$((v2 + 1))），上電失敗；移除標記"
+	uncap
+	reidle
+	rm -f "$M"
+	sync
+	status "USB-A: power-up FAILED (GPIO), see: journalctl -u m2c-usba-host"
+	ready
+	exit 1
+}
+# 開 5V 的前後暫時把每個 cpufreq policy 的上限壓到最低頻率，結束（含失敗）一定還原
+capped=
+cap() {
+	[ "${M2C_UA_CPUCAP:-2}" != 0 ] || return 0
+	for p in "$CPUF"/policy*; do
+		if [ ! -w "$p/scaling_max_freq" ] || [ ! -r "$p/cpuinfo_min_freq" ]; then continue; fi
+		cat "$p/scaling_max_freq" > "$RD/usba-cpucap.$(basename "$p")" 2> /dev/null || continue
+		cat "$p/cpuinfo_min_freq" > "$p/scaling_max_freq" 2> /dev/null && capped="$capped $p"
+	done
+}
+# 開機期間的 CPU 上限：存原值（usba-bootcap.*），開機完成後 unbootcap 還原
+bootcapped=
+bootcap() {
+	[ "${M2C_UA_BOOTCAP:-1228800}" != 0 ] || return 0
+	for p in "$CPUF"/policy*; do
+		if [ ! -w "$p/scaling_max_freq" ]; then continue; fi
+		cat "$p/scaling_max_freq" > "$RD/usba-bootcap.$(basename "$p")" 2> /dev/null || continue
+		echo "${M2C_UA_BOOTCAP:-1228800}" > "$p/scaling_max_freq" 2> /dev/null && bootcapped="$bootcapped $p"
+	done
+}
+# 還原成 cpuinfo_max_freq，不用存下來的值：核心 m2c31 起開機上限與依電壓調整的上限用 cpufreq QoS，scaling_max_freq 讀到的是
+# 有效值（例如開機上限 1228800），存起來再寫回會變成永久的使用者上限、之後一直卡在 1.2 GHz（11-16 fedora-desktop 實測）。
+unbootcap() {
+	for p in $bootcapped; do
+		cat "$p/cpuinfo_max_freq" > "$p/scaling_max_freq" 2> /dev/null
+		rm -f "$RD/usba-bootcap.$(basename "$p")"
+	done
+	bootcapped=
+}
+uncap() {
+	for p in $capped; do
+		cat "$p/cpuinfo_max_freq" > "$p/scaling_max_freq" 2> /dev/null
+		rm -f "$RD/usba-cpucap.$(basename "$p")"
+	done
+	capped=
+}
+trap 'uncap; unbootcap' EXIT
+trap 'uncap; unbootcap; exit 143' TERM INT
+
+mkdir -p "$RD"
+bootcap
+if [ $mode != early ]; then
+	if [ $mode = late ]; then
+		status "USB-A: delayed after a power failure on the previous boot; it powers on when the boot load settles (within about a minute)."
+	else
+		status "USB-A: retrying after ${M2C_UA_STABLE:-120}s without it (power failures before; check the power supply)."
+	fi
+	c="CPU 上限沒有壓"
+	[ -n "$bootcapped" ] && c="CPU 上限已壓在 ${M2C_UA_BOOTCAP:-1228800} kHz"
+	say "$mode：等 multi-user.target、CPU 使用率穩定（最多 ${M2C_UA_DELAY:-60} 秒）才上電；$c"
+	wait_mu
+	settle_cpu "${M2C_UA_DELAY:-60}"
+fi
+noidle
+say "$mode 上電（uptime $(up) 秒）：開 Hub LDO（41＋186），USB2 切到 Hub（188）"
+hold 41=1 186=1 188=1
+sleep "${M2C_UA_STEP:-0.5}"
+cap
+say "開 USB-A 5V（146），uptime $(up) 秒；CPU 上限暫壓到最低頻率 ${M2C_UA_CPUCAP:-2} 秒（${capped:+已壓：}${capped:-沒有 cpufreq 可壓}）"
+hold 146=1
+sleep "${M2C_UA_CPUCAP:-2}"
+uncap
+status "USB-A: powered ($mode) at uptime $(up)s"
+ready
+if [ -n "$bootcapped" ]; then
+	wait_mu
+	sleep "${M2C_UA_BOOTCAP_HOLD:-10}"
+	fl=${M2C_UA_FIRSTLOGIN:-/root/.not_logged_in_yet} i=0
+	if [ -e "$fl" ]; then
+		say "首次開機：CPU 上限維持到 Armbian 首次設定完成"
+		while [ -e "$fl" ] && [ $i -lt "${M2C_UA_FIRSTLOGIN_MAX:-3600}" ]; do
+			sleep 5
+			i=$((i + 5))
+		done
+	fi
+	# 首次設定剛結束時桌面版才啟動 lightdm 與桌面，一般開機也有自動登入的桌面：等 CPU 使用率穩定才還原
+	settle_cpu "${M2C_UA_SETTLE_MAX:-120}"
+	unbootcap
+	say "開機完成（uptime $(up) 秒），CPU 上限還原"
+fi
+sleep "${M2C_UA_STABLE:-120}"
+settle
+say "已穩定 ${M2C_UA_STABLE:-120} 秒，清除防迴圈標記（下次開機早期上電）"
+wait

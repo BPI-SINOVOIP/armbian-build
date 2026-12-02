@@ -1,0 +1,3 @@
+# BPI-M2C：板上 eMMC（mmcblk0，原廠 NV、License 與校準資料）與開機 SD 卡（mmcblk1，p1–p40 為原廠開機鏈、p41 為根）
+# 不在桌面顯示、也不讓 udisks 掛載，避免誤改；USB 隨身碟（sd*）照常顯示。pmem0 是原廠保留記憶體。
+SUBSYSTEM=="block", KERNEL=="mmcblk*|pmem*", ENV{UDISKS_IGNORE}="1"

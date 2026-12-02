@@ -1,0 +1,221 @@
+#!/bin/sh
+# BPI-M2C 板載網口開機自我修復：RTL8111H 偶爾在開機上電後 PCIe 與 PHY 都偵測到，但 PHY 一直沒有 link
+# （ethtool 只看到 10baseT、之後 PHY 存取逾時 rtl_ocp_gphy_cond）。2026-11-06 開機壓力測試 34 次有 1 次，
+# 供電壓降大的環境下首次開機也會發生；執行中重新上電（rmmod／modprobe
+# m2c_rtl8111_power：移除 PCIe 裝置、LAN_PWR_EN 關 200 ms 再開、重建 link）後 3.5 秒就 1000/full。
+# 這裡在開機後等網口：介面已 up 但連續 HOLD 秒沒有 carrier，就照上面重新上電一次，再等 carrier。
+# 每次開機最多一次；沒插網路線時只會多一次無害的重新上電。介面沒有 up（未使用網口）時不動。
+# 結果寫在 /run/m2c-eth-recover（ok／recovered／no-carrier／skipped），驗收腳本讀這個檔。
+# 執行中監看（M2C_ER_WATCH=1，systemd unit 設定）：開機檢查後繼續每 5 秒看一次；介面 up 但沒有 carrier，
+# 而且核心日誌出現比上次更新的 r8169 存取逾時（rtl_ocp_gphy_cond／rtl_eriar_cond == 1）或 NETDEV WATCHDOG，
+# 表示網卡當掉（2026-11-09 USB-A 主機模式下供電下陷時發生，PHY 不再回應），就同樣重新上電。
+# 單純拔網路線不會有這些訊息，不會觸發。
+# 重新上電後 RETRY_AFTER 秒（30）介面 up 卻仍沒有 link，就再重新上電一次，不受 5 分鐘間隔限制（2026-11-11 v18 兩次實測：
+# USB-A 上電讓網卡靜默卡死，重新上電後 PHY 仍不回應〔rtl_ocp_gphy_cond〕，那些逾時訊息在重新上電當下印出、被當成已處理，
+# 之後沒有新訊息就一直沒有 link；手動再重新上電一次就恢復）。拔網路線不會先觸發重新上電，所以不會進到這條。
+# 另一種是靜默卡死（2026-11-10 v16 首次開機實測）：carrier 還在，但收發計數都不動，r8169 沒有任何訊息
+# （傳送佇列沒滿，NETDEV WATCHDOG 也不會觸發）。所以 carrier 在時，若 rx_packets 連續 60 秒沒有增加，就 ping 一次
+# 預設閘道；ping 之後 rx_packets 仍完全不動（連 ARP 回覆都沒收到）才算卡死。閘道不回 ping 時 ARP 回覆照樣會讓計數增加，
+# 沒有預設閘道時不判斷。兩種情況共用限制：至少隔 5 分鐘、每次開機最多 6 次；紀錄附加在 /run/m2c-eth-recover.log。
+# 還有一種是 r8169 根本沒綁上（供電不足〔UVLO〕斷電後的開機）：RTL8111H 有列舉（10ec:8168），但 r8169 讀到
+# 全 1（unknown chip XID fcf）probe 失敗，沒有網路介面；重新上電後 3.7 秒就 1000/full。r8169 驅動已註冊而裝置一直沒有
+# driver 就是 probe 失敗：開機時連續 PROBE_TICKS 次看到就重新上電一次（結果記 recovered）；執行中監看時同樣處理，
+# 不受 5 分鐘間隔限制（只受每次開機 6 次限制），紀錄 runtime-repower-probe。
+# 2026-11-12（v19 第五輪 bookworm CLI，就地燒錄上傳 1.1 GB 時）：靜默卡死重新上電後不到 5 分鐘又卡、接著沒有 link 且 r8169 逾時，
+# 兩次都因間隔不足沒處理；逾時事件在判斷間隔「之前」就記成已看過，之後沒有新訊息，網口就一直沒有 link 到重開機。
+# 改成逾時事件先記為待處理（pend），間隔到了才重新上電、處理後或 link 回來才清掉；跳過的原因同一事件只印一次。
+set -u
+# 環境變數只供主機端測試替換 sysfs、模組命令與時間；板上一律用預設值。
+pci=${M2C_ER_PCI:-/sys/bus/pci/drivers/r8169}
+pcidev=${M2C_ER_PCIDEV:-/sys/bus/pci/devices}
+probe_ticks=${M2C_ER_PROBE_TICKS:-5}
+net=${M2C_ER_NET:-/sys/class/net}
+state=${M2C_ER_STATE:-/run/m2c-eth-recover}
+modcmd=${M2C_ER_MODCMD:-modprobe}
+wait_dev=${M2C_ER_WAIT_DEV:-60}
+hold=${M2C_ER_HOLD:-30}
+wait_after=${M2C_ER_WAIT_AFTER:-30}
+tick=${M2C_ER_TICK:-1}
+watch=${M2C_ER_WATCH:-0}
+watch_tick=${M2C_ER_WATCH_TICK:-5}
+min_gap=${M2C_ER_MIN_GAP:-300}
+retry_after=${M2C_ER_RETRY_AFTER:-30}
+max_runtime=${M2C_ER_MAX_RUNTIME:-6}
+klog=${M2C_ER_KLOG:-dmesg}
+stall_ticks=${M2C_ER_STALL_TICKS:-12}
+pingcmd=${M2C_ER_PING:-ping}
+gwcmd=${M2C_ER_GW:-default_gw}
+uptime_file=${M2C_ER_UPTIME:-/proc/uptime}
+
+say() { printf 'm2c-eth-recover：%s\n' "$*"; }
+done_with() {
+    echo "$1 $(cut -d' ' -f1 /proc/uptime 2>/dev/null)" > "$state"
+    say "$2"
+    [ "$watch" = 1 ] && [ "$1" != skipped ] && watch_loop
+    exit 0
+}
+
+# r8169 綁定的網路介面（板上只有 RTL8111H 一張）
+netdev() {
+    for n in "$pci"/*/net/*; do
+        [ -e "$n" ] && { basename "$n"; return 0; }
+    done
+    return 1
+}
+# 介面 up（IFF_UP）時 carrier 才讀得到
+is_up() { [ $(( $(cat "$1/flags" 2>/dev/null || echo 0) & 1 )) = 1 ]; }
+carrier() { [ "$(cat "$1/carrier" 2>/dev/null)" = 1 ]; }
+# r8169 驅動已註冊，但 PCIe 上的 RTL8111H 沒有 driver（probe 失敗）
+unbound_nic() {
+    [ -d "$pci" ] || return 1
+    for d in "$pcidev"/*; do
+        [ "$(cat "$d/vendor" 2>/dev/null)" = 0x10ec ] && [ "$(cat "$d/device" 2>/dev/null)" = 0x8168 ] &&
+            [ ! -e "$d/driver" ] && return 0
+    done
+    return 1
+}
+
+# 核心日誌裡最後一筆網卡當掉訊息的時間戳（沒有就是 0）
+hung_ts() {
+    $klog 2> /dev/null | grep -E 'rtl_ocp_gphy_cond == 1|rtl_eriar_cond == 1|NETDEV WATCHDOG: ' | tail -n 1 |
+        sed -n 's/^\[ *\([0-9.]*\)\].*/\1/p' | grep . || echo 0
+}
+default_gw() { ip -4 route show default dev "$1" 2> /dev/null | awk '{ print $3; exit }'; }
+rx_packets() { cat "$net/$1/statistics/rx_packets" 2> /dev/null || echo 0; }
+newer() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 > b + 0) }'; }
+repower() {
+    $modcmd -r m2c_rtl8111_power || say "卸載上電模組失敗"
+    $modcmd m2c_rtl8111_power || say "載入上電模組失敗"
+}
+watch_loop() {
+    seen=$(hung_ts)
+    last=-$min_gap
+    count=0
+    say "開始執行中監看（網卡當掉時重新上電）"
+    rx_last=
+    same=0
+    after=0
+    unb=0
+    pend=
+    skip=
+    while sleep "$watch_tick"; do
+        quick=0
+        d=$(netdev) && unb=0
+        if [ -z "$d" ]; then
+            unbound_nic || { unb=0; continue; }
+            unb=$((unb + 1))
+            [ "$unb" -ge "$probe_ticks" ] || continue
+            unb=0
+            d=RTL8111H
+            why="在 PCIe 上但 r8169 沒有綁上（probe 失敗）"
+            kind=runtime-repower-probe
+            quick=1
+        elif ! is_up "$net/$d"; then
+            same=0; continue
+        elif carrier "$net/$d"; then
+            after=0
+            pend=
+            # 靜默卡死：carrier 在、rx 計數連續 stall_ticks 次沒有增加，ping 閘道後仍不動
+            rx=$(rx_packets "$d")
+            if [ "$rx" != "$rx_last" ]; then rx_last=$rx; same=0; continue; fi
+            same=$((same + 1))
+            [ "$same" -ge "$stall_ticks" ] || continue
+            same=0
+            gw=$($gwcmd "$d")
+            [ -n "$gw" ] || continue
+            $pingcmd -c 2 -W 2 -I "$d" "$gw" > /dev/null 2>&1
+            [ "$(rx_packets "$d")" = "$rx" ] || continue
+            why="收發停住（carrier 在，rx 計數不動，ping 閘道 $gw 也沒有收到任何封包）"
+            kind=runtime-repower-stall
+        elif [ "$after" = 1 ] && [ $(($(cut -d. -f1 "$uptime_file") - last)) -ge "$retry_after" ]; then
+            why="重新上電後 ${retry_after} 秒仍沒有 link"
+            kind=runtime-repower-retry
+            quick=1
+        else
+            ts=$(hung_ts)
+            if newer "$ts" "$seen"; then
+                seen=$ts
+                pend=$ts
+            fi
+            [ -n "$pend" ] || continue
+            why="沒有 link 且 r8169 存取逾時（核心時間 $pend）"
+            kind="runtime-repower $pend"
+        fi
+        now=$(cut -d. -f1 "$uptime_file")
+        if [ "$quick" = 0 ] && [ $((now - last)) -lt "$min_gap" ]; then
+            if [ -n "$pend" ]; then
+                [ "$skip" = "gap $kind" ] || say "$d $why，距上次重新上電不到 ${min_gap} 秒，間隔到了再處理"
+            else
+                say "$d $why，距上次重新上電不到 ${min_gap} 秒，這次不處理"
+            fi
+            skip="gap $kind"
+            continue
+        fi
+        if [ "$count" -ge "$max_runtime" ]; then
+            [ "$skip" = "max $kind" ] || say "$d $why，本次開機已重新上電 $count 次，不再處理"
+            skip="max $kind"
+            continue
+        fi
+        say "$d $why，重新上電 RTL8111H"
+        repower
+        count=$((count + 1))
+        last=$now
+        after=1
+        pend=
+        skip=
+        echo "$kind $now" >> "$state.log"
+        seen=$(hung_ts)
+        rx_last=
+    done
+}
+
+first=ok
+n=0
+unb=0
+until dev=$(netdev); do
+    if [ "$first" = ok ] && unbound_nic; then
+        unb=$((unb + 1))
+        if [ "$unb" -ge "$probe_ticks" ]; then
+            say "RTL8111H 在 PCIe 上但 r8169 沒有綁上（probe 失敗），重新上電一次"
+            repower
+            first=recovered
+            n=0
+        fi
+    else
+        unb=0
+    fi
+    if [ "$n" -ge "$wait_dev" ]; then
+        [ "$first" = ok ] && done_with skipped "沒有 r8169 網路介面（上電模組可能失敗），不處理"
+        done_with skipped "重新上電後 ${wait_dev} 秒仍沒有 r8169 網路介面"
+    fi
+    n=$((n + 1)); sleep "$tick"
+done
+sys=$net/$dev
+down=0
+while :; do
+    if carrier "$sys"; then
+        [ "$first" = ok ] && done_with ok "$dev 有 link，不需處理"
+        done_with recovered "r8169 重新上電後 $dev 有 link"
+    fi
+    if is_up "$sys"; then
+        down=$((down + 1))
+    else
+        down=0
+    fi
+    [ "$down" -lt "$hold" ] || break
+    n=$((n + 1))
+    # 介面一直沒有 up（例如使用者停用網口）就不處理
+    [ "$n" -lt $((wait_dev + hold * 4)) ] || done_with skipped "$dev 沒有 up，不處理"
+    sleep "$tick"
+done
+
+say "$dev 已 up 但 ${hold} 秒沒有 carrier，重新上電 RTL8111H 一次"
+repower
+n=0
+while [ "$n" -lt "$wait_after" ]; do
+    if dev=$(netdev) && carrier "$net/$dev"; then
+        done_with recovered "重新上電後 $dev 有 link（$n 秒）"
+    fi
+    n=$((n + 1)); sleep "$tick"
+done
+done_with no-carrier "重新上電後 ${wait_after} 秒仍沒有 link（網路線沒插或對端沒有訊號）"

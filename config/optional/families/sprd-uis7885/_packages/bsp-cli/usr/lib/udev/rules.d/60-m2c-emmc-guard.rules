@@ -1,0 +1,4 @@
+# BPI-M2C：板上 eMMC（裝置類型 MMC）出現或分區表重讀時立刻設唯讀（NV、校準、分區表、開機鏈）；見 m2c-emmc-guard。
+# nowatch：60-block.rules 對磁碟開 inotify watch，有人以寫入模式開了 eMMC 再關掉（例如被擋下的 dd）就重讀分區表，
+# 重讀時新分割沿用整顆的唯讀狀態、短暫失去個別設定；eMMC 本來就不給寫，不需要這個 watch。
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="mmcblk[0-9]*", ATTRS{type}=="MMC", OPTIONS+="nowatch", RUN+="/usr/lib/m2c/m2c-emmc-guard device %k"

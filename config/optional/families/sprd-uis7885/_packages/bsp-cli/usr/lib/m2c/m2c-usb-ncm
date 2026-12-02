@@ -1,0 +1,54 @@
+#!/bin/sh
+# BPI-M2C USB NCM 管理口：沿用 2026-10-30 實機通過的 VID/PID、NCM MAC 與 192.168.88.2/24，
+# 只建立 NCM function 並直接綁 UDC；不啟動 adbd，不改預設路由。
+set -eu
+udc=25100000.dwc3
+g=/sys/kernel/config/usb_gadget/m2c
+stop() { printf 'm2c-usb-ncm：%s\n' "$*" >&2; exit 1; }
+
+start() {
+    i=0
+    while [ ! -d "/sys/class/udc/$udc" ]; do
+        i=$((i+1)); [ "$i" -le 30 ] || stop "30 秒內未見預期 UDC $udc"
+        sleep 1
+    done
+    mkdir -p /sys/kernel/config
+    mountpoint -q /sys/kernel/config || mount -t configfs configfs /sys/kernel/config
+    [ ! -e "$g" ] || stop 'gadget 已存在，保留現有設定，不重綁'
+    for other in /sys/kernel/config/usb_gadget/*/UDC; do
+        [ -f "$other" ] || continue
+        [ -z "$(cat "$other")" ] || stop "UDC 已由 ${other%/UDC} 使用"
+    done
+    mkdir "$g"
+    mkdir -p "$g/strings/0x409" "$g/configs/b.1/strings/0x409"
+    printf 0x1782 > "$g/idVendor"
+    printf 0x4064 > "$g/idProduct"
+    printf 0x0404 > "$g/bcdDevice"
+    printf 0 > "$g/bDeviceClass"
+    printf M2C-ARMBIAN-DEV > "$g/strings/0x409/serialnumber"
+    printf Unisoc-phone > "$g/strings/0x409/manufacturer"
+    printf M2C-Armbian-NCM > "$g/strings/0x409/product"
+    printf ncm > "$g/configs/b.1/strings/0x409/configuration"
+    printf 500 > "$g/configs/b.1/MaxPower"
+    printf 0xc0 > "$g/configs/b.1/bmAttributes"
+    mkdir "$g/functions/ncm.gs0"
+    # NCM 連入 configuration 前設定 MAC；連結後核心會拒絕修改。
+    printf 02:00:00:00:88:02 > "$g/functions/ncm.gs0/dev_addr"
+    printf 02:00:00:00:88:01 > "$g/functions/ncm.gs0/host_addr"
+    ln -s "$g/functions/ncm.gs0" "$g/configs/b.1/f1"
+    printf '%s' "$udc" > "$g/UDC"
+    printf 'm2c-usb-ncm：已綁定 %s，介面 %s。\n' "$udc" "$(cat "$g/functions/ncm.gs0/ifname" 2>/dev/null || echo 未知)"
+}
+
+teardown() {
+    [ -d "$g" ] || return 0
+    [ -z "$(cat "$g/UDC" 2>/dev/null)" ] || printf '\n' > "$g/UDC"
+    rm -f "$g/configs/b.1/f1"
+    rmdir "$g/configs/b.1/strings/0x409" "$g/configs/b.1" "$g/functions/ncm.gs0" "$g/strings/0x409" "$g"
+}
+
+case "${1:-}" in
+    start) start ;;
+    stop) teardown ;;
+    *) stop '用法：m2c-usb-ncm start|stop' ;;
+esac

@@ -1,0 +1,113 @@
+#!/bin/sh
+# HDMI 與 7 吋 MIPI 屏（嘉中 JZ-B2601A070G JD9365；v19.3 起另有恒泰诚 ILI9881C；接 MIPI 排線座 CN6601）二選一（v18）：DPU 只有一個 DSI 輸出，重開才切換。
+# 設定在 /boot/armbianEnv.txt 的 m2c_display：auto（預設）、hdmi、lcd。U-Boot（開機鏈 v4）點亮前讀屏的觸控 IC（GT911）
+# 產品 ID：auto 時偵測到屏就用屏，否則 HDMI；hdmi、lcd 強制。boot.scr 照 U-Boot 點亮的那一路套 sprd-m2c-lcd7.dtbo 與 lcd_name，
+# 偵測結果以 m2c.detect=tp:N 傳給核心。HDMI 有沒有接螢幕在這裡經 DDC（AP_IIC3＝i2c@2270000，0x50）讀 EDID 標頭。
+# 寫法：另寫新檔、fsync 後 rename 取代（U-Boot 讀 ext4 不重播 journal，不在原檔上改；見 KNOWN_ISSUES 第 18 項），
+# 再以 fsfreeze 凍結／解凍 /boot 所在的檔案系統，強制 journal checkpoint：rename 的目錄項與新 inode 在 commit 後只在 journal 裡，
+# U-Boot 要等 checkpoint 才看得到。2026-11-12 v19 實測：沒有這一步時 m2c-display lcd 後重開，U-Boot 讀到舊的 auto
+# （根檔案系統掛載 commit=120，關機時也沒有 checkpoint；Linux 掛載時重播 journal，所以下一次才生效）。
+# 用法：m2c-display                  顯示設定值、這次開機的輸出與偵測結果
+#       m2c-display auto|hdmi|lcd    改設定（要 root），重開後生效
+set -eu
+ENV=${M2C_DISPLAY_ENV:-/boot/armbianEnv.txt}
+# 只有改真正的 /boot/armbianEnv.txt 時才 fsfreeze（主機端測試給假的檔案時預設不凍結，可設 M2C_DISPLAY_FREEZE=1 測流程）
+FREEZE=${M2C_DISPLAY_FREEZE:-$([ -z "${M2C_DISPLAY_ENV:-}" ] && echo 1 || echo 0)}
+CMDLINE=${M2C_DISPLAY_CMDLINE:-/proc/cmdline}
+
+# 與 U-Boot 相同：只有 hdmi、lcd 是強制，其他值或沒有這行都是 auto
+setting() {
+	v=$(sed -n 's/^m2c_display=//p' "$ENV" | tail -n 1)
+	case "$v" in hdmi | lcd) echo "$v" ;; *) echo auto ;; esac
+}
+
+running() {
+	n=$(tr ' ' '\n' < "$CMDLINE" | sed -n 's/^lcd_name=//p' | head -n 1)
+	case "$n" in lcd_jd9365_mipi_wxga | lcd_ili9881c_truly_mipi_wxga) echo lcd ;; *) echo hdmi ;; esac
+}
+
+# v19.3：屏模式時是哪一種面板（U-Boot v4.3 讀 ID 選：讀到 0x9881 是恒泰诚 ILI9881C，否則嘉中 JD9365）
+panel() {
+	n=$(tr ' ' '\n' < "$CMDLINE" | sed -n 's/^lcd_name=//p' | head -n 1)
+	case "$n" in
+	lcd_jd9365_mipi_wxga) echo "嘉中 JZ-B2601A070G（JD9365，$n）" ;;
+	lcd_ili9881c_truly_mipi_wxga) echo "恒泰诚 7 吋（ILI9881C，$n）" ;;
+	*) echo "（沒有用屏）" ;;
+	esac
+}
+
+detected() {
+	d=$(tr ' ' '\n' < "$CMDLINE" | sed -n 's/^m2c.detect=//p' | head -n 1)
+	case ",$d," in
+	*,tp:1,*) echo "屏的觸控 IC 有回應（U-Boot，$d）" ;;
+	*,tp:0,*) echo "屏的觸控 IC 沒有回應（U-Boot，$d）" ;;
+	*) echo "（這次開機的 U-Boot 沒有偵測結果）" ;;
+	esac
+}
+
+# HDMI 的 EDID：經 DDC 讀 0x50 的前 8 bytes，標頭 00 ff ff ff ff ff ff 00 才算（測試可用 M2C_DISPLAY_EDID 給定結果）
+edid() {
+	[ -z "${M2C_DISPLAY_EDID:-}" ] || { echo "$M2C_DISPLAY_EDID"; return; }
+	b=
+	for a in /sys/class/i2c-adapter/i2c-*; do
+		case $(readlink -f "$a/of_node" 2> /dev/null) in */i2c@2270000) b=${a##*-} ;; esac
+	done
+	if [ -z "$b" ] || ! command -v i2ctransfer > /dev/null 2>&1; then
+		echo "無法讀（沒有 DDC 匯流排或 i2c-tools）"
+	elif ! h=$(i2ctransfer -y "$b" w1@0x50 0x00 r8 2> /dev/null); then
+		echo "讀不到（i2c-$b）"
+	elif [ "$h" = "0x00 0xff 0xff 0xff 0xff 0xff 0xff 0x00" ]; then
+		echo "讀得到（i2c-$b）"
+	else
+		echo "標頭不對（i2c-$b：$h）"
+	fi
+}
+
+if [ $# -eq 0 ]; then
+	s=$(setting) r=$(running)
+	echo "設定（$ENV）：$s"
+	echo "這次開機：$r"
+	[ "$r" = lcd ] && echo "屏的面板：$(panel)"
+	echo "偵測：$(detected)"
+	echo "HDMI EDID：$(edid)"
+	case "$s" in auto) ;; *) [ "$s" = "$r" ] || echo "設定與這次開機不同，重開後生效。" ;; esac
+	exit 0
+fi
+case "$1" in
+auto | hdmi | lcd) want=$1 ;;
+*)
+	echo "用法：m2c-display [auto|hdmi|lcd]" >&2
+	exit 2
+	;;
+esac
+[ -f "$ENV" ] || { echo "m2c-display：找不到 $ENV" >&2; exit 1; }
+if [ "$(setting)" = "$want" ] && grep -q "^m2c_display=$want\$" "$ENV"; then
+	echo "已經是 $want。"
+	exit 0
+fi
+tmp=$(mktemp "$(dirname "$ENV")/.armbianEnv.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+grep -v '^m2c_display=' "$ENV" > "$tmp" || true
+echo "m2c_display=$want" >> "$tmp"
+chmod --reference="$ENV" "$tmp" 2> /dev/null || chmod 644 "$tmp"
+sync "$tmp"
+mv -f "$tmp" "$ENV"
+trap - EXIT
+sync "$(dirname "$ENV")"
+if [ "$FREEZE" = 1 ]; then
+	mp=$(findmnt -n -o TARGET --target "$(dirname "$ENV")" 2> /dev/null || true)
+	if [ -n "$mp" ] && command -v fsfreeze > /dev/null 2>&1; then
+		trap 'fsfreeze -u "$mp" 2> /dev/null || true' EXIT
+		if fsfreeze -f "$mp"; then
+			fsfreeze -u "$mp"
+		else
+			echo "m2c-display：fsfreeze $mp 失敗，U-Boot 可能要到下下次開機才讀到新設定" >&2
+		fi
+		trap - EXIT
+	fi
+fi
+echo "m2c_display=$want 已寫入 $ENV，重開後生效。"
+case "$want" in
+lcd) echo "7 吋屏要接在 MIPI 排線座 CN6601；HDMI 會沒有畫面。改回：m2c-display auto（或 hdmi）" ;;
+auto) echo "開機時 U-Boot 偵測到屏的觸控 IC 就用屏，否則 HDMI。" ;;
+esac

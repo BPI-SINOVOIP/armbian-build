@@ -1,0 +1,6 @@
+#!/bin/sh
+# BPI-M2C（v28）：用本系統的 kmod 重建模組索引。Armbian 的核心套件附的索引是建置主機（較新的 kmod）產生的，
+# jammy 的 kmod 29 讀不懂其中內建模組的索引：modinfo zram 查不到，armbian-zram-config 就不建 zram 交換區。
+# 在 initramfs-tools（同目錄、名稱排在後面）之前執行。參數：核心版本。
+case "$1" in 5.4.180-*) ;; *) exit 0 ;; esac
+exec depmod -a "$1"

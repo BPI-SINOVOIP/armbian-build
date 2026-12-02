@@ -1,0 +1,13 @@
+[Unit]
+Description=BPI-M2C 低電量正常關機（無外部供電且電池見底時 poweroff）
+Documentation=file:///usr/lib/m2c/m2c-battery-guard
+ConditionPathExists=/sys/class/power_supply/battery
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/m2c/m2c-battery-guard
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

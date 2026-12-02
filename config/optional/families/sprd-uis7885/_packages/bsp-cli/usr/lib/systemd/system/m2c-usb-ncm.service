@@ -1,0 +1,17 @@
+[Unit]
+Description=BPI-M2C USB NCM 管理口（192.168.88.2/24）
+Documentation=file:///usr/lib/m2c/m2c-usb-ncm
+After=sys-kernel-config.mount systemd-modules-load.service
+ConditionPathExists=/sys/kernel/config
+# USB-A 主機 DTB（m2c9 起預設）usb3 沒有 extcon、Type-C 只供電，沒有 UDC，不啟動 USB NCM
+ConditionPathExists=/proc/device-tree/soc/ipa-apb/usb3@25100000/extcon
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/m2c/m2c-usb-ncm start
+ExecStop=/usr/lib/m2c/m2c-usb-ncm stop
+TimeoutStartSec=45
+
+[Install]
+WantedBy=multi-user.target

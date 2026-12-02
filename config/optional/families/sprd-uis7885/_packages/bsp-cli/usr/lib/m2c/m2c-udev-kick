@@ -1,0 +1,43 @@
+#!/bin/sh
+# BPI-M2C：開機 coldplug 之後 udev 佇列卡住時叫醒 systemd-udevd（v22，2026-11-19）。
+# 與 initramfs 的 etc/initramfs-tools/scripts/init-bottom/m2c-udev-kick（v19）同一個問題：trixie 的 systemd-udevd 257 在 5.4 核心上
+# 偶爾漏收 worker 的完成通知——worker 全都閒著（epoll_wait），/run/udev/queue 卻一直在，要等 180 秒事件逾時把 worker 殺掉才清空。
+# 實測：真正根目錄也會發生（trixie 一般重開多半有，卡的是
+# vbc_turning0～3 等事件）；這段期間 `udevadm settle` 全部逾時（m2c-unisoc-npu 1.1.0-m2c2 的服務因此失敗）。
+# 改 log level 會讓 udevd 重設 worker，佇列 0.1 秒內清空（initramfs 版的第一步，v19 實測 4/4、v22 真正根目錄實測同樣有效）。
+# 只在「佇列 10 秒還沒清空，而且所有 udev worker 都閒在 epoll_wait」時動作（有 worker 真的在處理事件就不碰），最多三次。
+# noble／bookworm／jammy（systemd 255 以前）沒有這個問題，佇列會在 10 秒內清空、直接結束。
+q=/run/udev/queue
+lvl=$(sed -n 's/^[[:space:]]*udev_log[[:space:]]*=[[:space:]]*"\{0,1\}\([a-z0-9]*\)"\{0,1\}.*/\1/p' /etc/udev/udev.conf 2> /dev/null | tail -1)
+[ -n "$lvl" ] || lvl=info
+# 只用 shell 內建的 read（逐一 cat 每個程序要 fork 幾百次，實測多花 3 秒 CPU）
+idle_workers() {
+	n=0
+	for p in /proc/[0-9]*; do
+		c=
+		{ read -r c < "$p/comm"; } 2> /dev/null
+		[ "$c" = "(udev-worker)" ] || continue
+		w=
+		{ read -r w < "$p/wchan"; } 2> /dev/null
+		[ "$w" = do_epoll_wait ] || return 1
+		n=$((n + 1))
+	done
+	[ $n -gt 0 ]
+}
+udevadm settle --timeout=10 && exit 0
+for try in 1 2 3; do
+	[ -e $q ] || exit 0
+	if idle_workers && sleep 1 && idle_workers && [ -e $q ]; then
+		echo "udev 佇列 $(cut -d' ' -f1 /proc/uptime) 秒仍未清空、worker 都閒著：改 log level 叫醒 systemd-udevd（第 $try 次）"
+		udevadm control --log-level=debug
+		udevadm control --log-level="$lvl"
+		if udevadm settle --timeout=10; then
+			echo "udev 佇列已清空（$(cut -d' ' -f1 /proc/uptime) 秒）"
+			exit 0
+		fi
+	elif udevadm settle --timeout=10; then
+		exit 0
+	fi
+done
+echo "udev 佇列仍未清空（有 worker 在處理事件，交給 systemd-udevd 的事件逾時）"
+exit 0

@@ -1,0 +1,20 @@
+#!/bin/sh
+# BPI-M2C（核心 5.4.180-m2c33 起）：喇叭功放 AW87390（AW87391 腳位相容）的調音檔 aw87xxx_acf.bin 放進 initramfs。
+# 驅動 aw87xxx-pa 是內建（=y，原廠 hook 直接呼叫它），probe 後 3 秒用 request_firmware 讀 ACF、失敗再重試 5 次（每次 1 秒），
+# 這時通常還在 initramfs 階段，所以 initramfs 裡也要有一份；換了 ACF 要 update-initramfs -u。
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in
+prereqs)
+	prereqs
+	exit 0
+	;;
+esac
+. /usr/share/initramfs-tools/hook-functions
+for f in /usr/lib/firmware/aw87xxx_acf.bin /lib/firmware/aw87xxx_acf.bin; do
+	if [ -f "$f" ]; then
+		copy_file firmware "$f" /lib/firmware/aw87xxx_acf.bin
+		break
+	fi
+done
+exit 0

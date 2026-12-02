@@ -1,0 +1,23 @@
+#!/bin/sh
+# BPI-M2C 板載 Wi-Fi／藍牙（UMW2652，marlin3 lite，SDIO）：開機後載入原廠 WCN 驅動。
+# wcn_bsp、sprd_wlan_combo、sprdbt_tty 在核心套件的 m2c-vendor-blacklist.conf 裡（不依別名自動載入），
+# 明確 modprobe 不受 blacklist 影響。sprd_wlan_combo 載入時打開 WCN 晶片，以 request_firmware 讀
+# /lib/firmware/wcnmodem.bin（不用 wcnmodem 分割，與 NV 無關）與 wifi_board_config.ini；晶片第一次上電（WCN_AUTO）會先下載
+# gnssmodem.bin 做校準，沒有它整個上電逾時失敗（2026-11-11 實測），所以 GNSS 韌體也要在。sprdbt_tty 建立 /dev/ttyBT0，
+# udev 規則接著啟動 m2c-bt.service（hciattach_sprd）。
+# 晶片從 VBAT 取電：等開機負載降下來再上電（與 m2c-usba-host 相同的考量，供電路徑壓降大時開機尖峰再疊上去會 UVLO）。
+set -u
+FW=${M2C_WCN_FW:-/lib/firmware/wcnmodem.bin}
+MODPROBE=${M2C_WCN_MODPROBE:-modprobe}
+say() { printf 'm2c-wcn：%s\n' "$*"; }
+[ -f "$FW" ] || { say "沒有 $FW，不載入"; exit 0; }
+sleep "${M2C_WCN_DELAY:-15}"
+for m in wcn_bsp sprd_wlan_combo sprdbt_tty; do
+	if $MODPROBE "$m"; then
+		say "已載入 $m"
+	else
+		say "載入 $m 失敗"
+		exit 1
+	fi
+done
+say "完成"

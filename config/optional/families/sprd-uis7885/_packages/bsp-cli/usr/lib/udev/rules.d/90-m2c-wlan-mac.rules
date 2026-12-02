@@ -1,0 +1,3 @@
+# BPI-M2C 板載 Wi-Fi：sprd_wlan_combo 每次載入都用亂數 MAC，依 machine-id 改成固定位址（見 /usr/lib/m2c/m2c-wlan-mac）。
+# 板載的 wlan 介面在 /devices/virtual（沒有上層裝置）；USB Wi-Fi 網卡不在這裡，不受影響。
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="wlan[0-9]*", DEVPATH=="/devices/virtual/net/*", RUN+="/usr/lib/m2c/m2c-wlan-mac $name"

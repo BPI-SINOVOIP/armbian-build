@@ -1,0 +1,5 @@
+# BPI-M2C：類比音效卡 sprdphone-sc2730（DT sound@0）不給 PulseAudio 使用。
+# 核心套件 m2c16 起 sound@0 在 DT 已停用（M2C 沒有 UCP1301；類比輸出要原廠音訊 DSP 參數才會跑，DMA 送一批就停），這條只是保險。
+# HDMI 聲音（sound@1，ALSA 卡 m2c-hdmi，AP IIS0 → LT8912B）照常給 PulseAudio。
+# 舊紀錄：m2c15 以前 sound@1 是 AGCP TDM，PulseAudio 閒置停止時讀已關時脈的暫存器 → panic（2026-11-09 v15），當時兩張都忽略。
+SUBSYSTEM=="sound", KERNEL=="card*", KERNELS=="sound@0", ENV{PULSE_IGNORE}="1"

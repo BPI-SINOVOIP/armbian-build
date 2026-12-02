@@ -1,0 +1,16 @@
+#!/bin/sh
+# 板載 Wi-Fi（sprd_wlan_combo）的 MAC：晶片沒有燒錄位址，驅動每次載入都以 40:45:da 開頭亂數產生，
+# 卻標成 addr_assign_type 0（永久），所以 99-default.link 的 MACAddressPolicy=persistent 不會處理，每次開機位址都不同。
+# 由 90-m2c-wlan-mac.rules 在 wlan 介面出現時呼叫：依 machine-id 產生固定的本地管理位址（每片板子不同、重開不變），
+# 在 NetworkManager／wpa_supplicant 用到之前設定。
+# 用法：m2c-wlan-mac <介面>
+set -eu
+IF=${1:?用法：m2c-wlan-mac <介面>}
+ID=$(cat "${M2C_WM_MACHINE_ID:-/etc/machine-id}")
+[ -n "$ID" ] || { echo "m2c-wlan-mac：machine-id 是空的，不設定"; exit 0; }
+H=$(printf 'm2c-wlan:%s:%s' "$ID" "$IF" | sha256sum | cut -c1-12)
+# 第一個位元組：清掉群播位元、設定本地管理位元
+B0=$(printf '%02x' $(( (0x$(echo "$H" | cut -c1-2) & 0xfc) | 0x02 )))
+MAC=$(echo "$B0$(echo "$H" | cut -c3-12)" | sed 's/../&:/g; s/:$//')
+${M2C_WM_IP:-ip} link set dev "$IF" address "$MAC"
+echo "m2c-wlan-mac：$IF $MAC"

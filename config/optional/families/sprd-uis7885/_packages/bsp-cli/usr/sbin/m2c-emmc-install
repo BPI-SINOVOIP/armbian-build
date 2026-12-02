@@ -1,0 +1,252 @@
+#!/bin/sh
+# m2c-emmc-install — BPI-M2C：把目前在 SD 卡（或 USB 碟）上執行的系統裝到板上 eMMC，**不動出廠 NV**。
+#
+# 板上 eMMC 出廠就有這塊板子自己的 NV（IMEI、授權、射頻校準、產線資料）與分區表。本程式：
+#   1. 核對：系統不是從 eMMC 執行；eMMC 有出廠分割（名稱）；要寫的分割不和任何受保護分割重疊、大小夠；
+#   2. 備份：NV／校準分割（miscdata、miscdata_bak、prodnv、nr_fixnv1／2、nr_runtimenv1／2、nr_deltanv）與主備 GPT
+#      存到 SD 的 /var/backups/m2c-emmc-nv/<日期>/（OpenWrt 是 /root/m2c-emmc-nv/<日期>/，附 SHA256SUMS）；檢查 nr_fixnv1／2 表頭；記下所有受保護分割的雜湊；
+#   3. 只按名稱寫：開機鏈（sml、trustos、teecfg、uboot 與 *_bak、logo、fbootlogo，內容取自目前開機卡的同名主分割）、
+#      userdata（重新建 ext4，複製目前的根目錄，改 fstab／armbianEnv.txt／grub.cfg 的根分割）；寫完讀回核對；
+#   4. 核對所有受保護分割（含全部 NV）與分區表雜湊和寫之前完全相同，重新上鎖（m2c-emmc-guard）。
+# 絕不寫：分區表（GPT）、boot0／boot1（SPL）、任何 NV／校準／產線分割。eMMC 原本的 userdata（出廠系統的資料區）會被清除。
+#
+# 用法：m2c-emmc-install [--check] [--yes] [--backup-dir 目錄]
+#   --check       只核對與列出計畫，不寫任何東西
+#   --yes         不再詢問（自動化用）
+#   --backup-dir  NV 備份放哪裡（預設 /var/backups/m2c-emmc-nv/<日期>，OpenWrt 為 /root/m2c-emmc-nv/<日期>）；建議之後另外複製到電腦保存
+# 裝好後：拔掉 SD 卡（或把板上開機開關撥到 eMMC）重開，就從 eMMC 開機。開機順序仍是 USB → SD → eMMC → 網路。
+set -u
+VERSION=1.0.1
+PROTECT_NV="miscdata miscdata_bak prodnv nr_fixnv1 nr_fixnv2 nr_runtimenv1 nr_runtimenv2 nr_deltanv"
+CHAIN="sml trustos teecfg uboot sml_bak trustos_bak teecfg_bak uboot_bak logo fbootlogo"
+GUARD=/usr/lib/m2c/m2c-emmc-guard
+CHECK=0 YES=0 BK=
+while [ $# -gt 0 ]; do
+	case $1 in
+		--check) CHECK=1 ;;
+		--yes) YES=1 ;;
+		--backup-dir) BK=${2:-}; shift ;;
+		-h | --help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+		*) echo "不認得的選項：$1（--help 看用法）" >&2; exit 2 ;;
+	esac
+	shift
+done
+say() { echo "m2c-emmc-install: $*"; }
+# 暫存目錄：OpenWrt 沒有 /run（用 /tmp，tmpfs）
+TMPD=/run; [ -d /run ] && [ -w /run ] || TMPD=/tmp
+die() { echo "m2c-emmc-install: 停止：$*" >&2; [ -n "${EMMC:-}" ] && [ -x "$GUARD" ] && "$GUARD" lock > /dev/null 2>&1; exit 1; }
+in_list() { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
+[ "$(id -u)" = 0 ] || die "要用 root 執行（sudo m2c-emmc-install）"
+for c in blockdev dd cmp sha256sum mkfs.ext4 dumpe2fs e2fsck mount umount tar blkid; do command -v $c > /dev/null 2>&1 || die "缺少指令 $c"; done
+[ -x "$GUARD" ] || die "缺少 $GUARD"
+
+# ---- 裝置 ----
+dtype() { cat "/sys/block/$1/device/type" 2> /dev/null; }
+EMMC=
+for b in /sys/block/mmcblk[0-9]*; do
+	n=${b##*/}; case $n in *boot[0-9] | *rpmb) continue ;; esac
+	[ "$(dtype "$n")" = MMC ] && EMMC=$n
+done
+[ -n "$EMMC" ] || die "找不到板上 eMMC"
+# 根目錄的裝置：/proc/self/mountinfo 第 3 欄的 主:次 號碼對到 /sys/dev/block（/proc/mounts 可能只寫 /dev/root）
+mm=$(awk '$5 == "/" { m = $3 } END { print m }' /proc/self/mountinfo)
+rootpart=$(basename "$(readlink -f "/sys/dev/block/$mm" 2> /dev/null)" 2> /dev/null)
+[ -n "$mm" ] && [ -e "/sys/class/block/$rootpart/partition" ] || die "看不出根目錄在哪個分割（$mm）"
+rootsrc=/dev/$rootpart
+SRC=$(basename "$(readlink -f "/sys/class/block/$rootpart/..")")
+[ -e "/sys/block/$SRC" ] || die "找不到根目錄 $rootsrc 所在的磁碟"
+[ "$SRC" != "$EMMC" ] || die "系統現在就是從 eMMC 執行；請從 SD 卡開機再安裝"
+partname() { sed -n 's/^PARTNAME=//p' "/sys/class/block/$1/uevent" 2> /dev/null; }
+# 依名稱找分割：<磁碟> <名稱> → 裝置名（找不到或重複就空）
+byname() {
+	r= c=0
+	for p in /sys/class/block/"$1"*[0-9]; do
+		q=${p##*/}; [ "$q" = "$1" ] && continue
+		[ "$(partname "$q")" = "$2" ] && { r=$q; c=$((c + 1)); }
+	done
+	[ $c = 1 ] && echo "$r"
+}
+psize() { cat "/sys/class/block/$1/size"; }    # 512 byte 磁區
+pstart() { cat "/sys/class/block/$1/start"; }
+
+say "版本 $VERSION；來源：/dev/$SRC（$(dtype "$SRC" || echo USB)，根目錄 $rootsrc）；目標：/dev/$EMMC（eMMC $(cat /sys/block/$EMMC/device/name 2> /dev/null)，$(($(cat /sys/block/$EMMC/size) / 2097152)) GiB）"
+
+# ---- 核對 eMMC 分割 ----
+for n in $PROTECT_NV $CHAIN userdata; do [ -n "$(byname "$EMMC" "$n")" ] || die "eMMC 沒有（或有重複的）$n 分割：不是出廠分區表，不安裝"; done
+# 模式：BPI-M2C 映像（根目錄在 m2c-rootfs：複製根目錄到 eMMC userdata）或原廠 Yocto（根目錄在 system 分割：
+# 依名稱原樣複製系統分割 boot／dtb／dtbo／system／recovery*，userdata 重建並複製 SD 上 /mnt/userdata 的內容）
+MODE=m2c
+case $(partname "$rootpart") in
+	m2c-rootfs) MODE=m2c ;;
+	system) MODE=yocto ;;
+	*) die "根目錄在 $(partname "$rootpart") 分割，不是 BPI-M2C 映像（m2c-rootfs）或原廠 Yocto（system）" ;;
+esac
+YOCTO_PARTS="boot dtb dtbo system recovery_dtb recovery recovery_system"
+[ $MODE = yocto ] && CHAIN="$CHAIN $YOCTO_PARTS"
+# 開機鏈來源：同名主分割（*_bak 也寫主分割的內容：映像的 *_bak 可能是空的，eMMC 上要有真的備援）
+srcof() { echo "${1%_bak}"; }
+for n in $CHAIN; do [ -n "$(byname "$SRC" "$(srcof "$n")")" ] || die "來源磁碟沒有 $(srcof "$n") 分割（不是 BPI-M2C 的映像？）"; done
+# 位元組比對用 cmp（OpenWrt 沒有 od）：開頭 4 bytes 要是 $2（printf 八進位跳脫）
+headis() { printf "$2" > "$TMPD/m2c-emmc-install.magic"; dd if="$1" bs=${#3} count=1 2> /dev/null | cmp -s - "$TMPD/m2c-emmc-install.magic"; }
+for n in sml trustos teecfg uboot; do
+	headis "/dev/$(byname "$SRC" "$n")" 'DHTB' 'DHTB' || die "來源 $n 開頭不是 DHTB 映像，不安裝"
+done
+say "模式：$([ $MODE = m2c ] && echo "BPI-M2C 映像（根目錄複製到 eMMC userdata）" || echo "原廠 Yocto（依名稱複製 $YOCTO_PARTS，userdata 重建）")"
+TARGETS="$CHAIN userdata"
+# 要寫的分割不能和任何其他分割重疊（特別是 NV），來源內容要放得下
+allp=
+for p in /sys/class/block/"$EMMC"p[0-9]*; do allp="$allp ${p##*/}"; done
+for n in $TARGETS; do
+	t=$(byname "$EMMC" "$n"); ts=$(pstart "$t"); te=$((ts + $(psize "$t")))
+	for q in $allp; do
+		[ "$q" = "$t" ] && continue
+		qs=$(pstart "$q"); qe=$((qs + $(psize "$q")))
+		[ "$te" -le "$qs" ] || [ "$qe" -le "$ts" ] || die "eMMC 的 $n 和 $(partname "$q") 重疊，不安裝"
+	done
+	[ "$ts" -ge 34 ] || die "eMMC 的 $n 起點 $ts 在分區表範圍內，不安裝"
+	if [ "$n" != userdata ]; then
+		s=$(byname "$SRC" "$(srcof "$n")")
+		[ "$(psize "$s")" -le "$(psize "$t")" ] || die "$n：來源 $(psize "$s") 磁區比 eMMC 的 $(psize "$t") 大"
+	fi
+done
+used=$(df -k / | awk 'NR == 2 { print $3 }')
+[ $MODE = yocto ] && used=$(df -k /mnt/userdata 2> /dev/null | awk 'NR == 2 { print $3 }') && : "${used:=0}"
+ud=$(byname "$EMMC" userdata); udk=$(($(psize "$ud") / 2))
+[ "$udk" -gt $((used + used / 5 + 524288)) ] || die "eMMC userdata（$((udk / 1048576)) GiB）放不下目前系統（已用 $((used / 1048576)) GiB）"
+# NV 表頭：nr_fixnv1／2 開頭是 magic 0x4e56（小端 56 4e 00 00）
+for n in nr_fixnv1 nr_fixnv2; do
+	headis "/dev/$(byname "$EMMC" $n)" '\126\116\000\000' 'xxxx' || say "注意：eMMC $n 的表頭不是預期的 NV 格式；照樣不會寫它，但這塊板子的 NV 可能早就不完整"
+done
+ud_partuuid=$(blkid -s PARTUUID -o value "/dev/$ud" 2> /dev/null)
+[ -n "$ud_partuuid" ] || die "讀不到 eMMC userdata 的 PARTUUID"
+say "eMMC 分割核對通過：將寫入 $TARGETS（userdata $((udk / 1048576)) GiB，PARTUUID $ud_partuuid）；不寫分區表、SPL、NV"
+if [ $CHECK = 1 ]; then say "--check：只核對，不寫入"; exit 0; fi
+if [ $YES = 0 ]; then
+	printf '%s' "eMMC 原本的 userdata（出廠系統的資料區）會被清除，NV 不受影響。輸入 yes 繼續："
+	read -r a; [ "$a" = yes ] || die "取消"
+fi
+
+# ---- 備份 NV 與分區表 ----
+# 預設放 /var/backups；/var 在記憶體（OpenWrt 的 /var 是指向 /tmp 的連結）時改放 /root，重開機後才還在
+if [ -z "$BK" ]; then
+	if [ -L /var ] || awk '$2 == "/var" && $3 == "tmpfs" { f = 1 } END { exit !f }' /proc/mounts; then BK=/root/m2c-emmc-nv/$(date +%Y%m%d-%H%M%S)
+	else BK=/var/backups/m2c-emmc-nv/$(date +%Y%m%d-%H%M%S); fi
+fi
+mkdir -p "$BK" || die "無法建立 $BK"
+chmod 0700 "$BK"
+for n in $PROTECT_NV; do dd if="/dev/$(byname "$EMMC" $n)" of="$BK/$n.bin" bs=1M 2> /dev/null || die "備份 $n 失敗"; done
+dd if="/dev/$EMMC" of="$BK/gpt-primary.bin" bs=512 count=34 2> /dev/null || die "備份主 GPT 失敗"
+tot=$(cat /sys/block/$EMMC/size)
+dd if="/dev/$EMMC" of="$BK/gpt-backup.bin" bs=512 skip=$((tot - 33)) count=33 2> /dev/null || die "備份備份 GPT 失敗"
+for p in $allp; do printf '%s\t%s\t%s\t%s\n' "$p" "$(partname "$p")" "$(pstart "$p")" "$(psize "$p")"; done > "$BK/parts.tsv"
+cat /sys/block/$EMMC/device/cid > "$BK/emmc-cid.txt" 2> /dev/null
+(cd "$BK" && sha256sum ./*.bin > SHA256SUMS) || die "算備份雜湊失敗"
+for n in $PROTECT_NV; do cmp -s "$BK/$n.bin" "/dev/$(byname "$EMMC" $n)" || die "$n 備份讀回不符"; done
+sync
+say "NV 與分區表已備份到 $BK（$(du -sh "$BK" | cut -f1)）；建議之後複製到電腦保存"
+
+# ---- 寫之前：受保護分割（目標以外的全部）與分區表雜湊 ----
+hash_protected() {
+	for p in $allp; do
+		n=$(partname "$p"); in_list "$n" "$TARGETS" && continue
+		# 執行時 NV 是 modem 服務正常會寫的（已備份），不列入「不得變動」
+		in_list "$n" "nr_runtimenv1 nr_runtimenv2" && continue
+		printf '%s %s\n' "$n" "$(sha256sum < "/dev/$p" | cut -d' ' -f1)"
+	done
+	printf 'gpt-primary %s\n' "$(dd if="/dev/$EMMC" bs=512 count=34 2> /dev/null | sha256sum | cut -d' ' -f1)"
+	printf 'gpt-backup %s\n' "$(dd if="/dev/$EMMC" bs=512 skip=$((tot - 33)) count=33 2> /dev/null | sha256sum | cut -d' ' -f1)"
+	for b in boot0 boot1; do [ -e "/dev/$EMMC$b" ] && printf '%s %s\n' "$b" "$(sha256sum < "/dev/$EMMC$b" | cut -d' ' -f1)"; done
+}
+say "記錄受保護分割雜湊（約 1～2 分鐘）…"
+hash_protected > "$BK/protected-before.sha256" || die "算受保護分割雜湊失敗"
+
+# ---- 寫開機鏈 ----
+"$GUARD" unlock $CHAIN || die "無法解鎖開機鏈分割"
+for n in $CHAIN; do
+	s=$(byname "$SRC" "$(srcof "$n")"); t=$(byname "$EMMC" "$n")
+	ss=$(psize "$s"); tsz=$(psize "$t")
+	dd if="/dev/$s" of="/dev/$t" bs=512 count="$ss" conv=fsync 2> /dev/null || die "寫 $n 失敗"
+	[ "$tsz" -gt "$ss" ] && dd if=/dev/zero of="/dev/$t" bs=512 seek="$ss" count=$((tsz - ss)) conv=fsync 2> /dev/null
+	a=$(dd if="/dev/$s" bs=512 count="$ss" 2> /dev/null | sha256sum | cut -d' ' -f1)
+	b=$(dd if="/dev/$t" bs=512 count="$ss" 2> /dev/null | sha256sum | cut -d' ' -f1)
+	[ "$a" = "$b" ] || die "$n 讀回不符"
+done
+"$GUARD" lock
+say "開機鏈 $(echo $CHAIN | wc -w) 個分割已寫入並讀回核對"
+
+# ---- userdata：新 ext4＋複製根目錄 ----
+MNT=$TMPD/m2c-emmc-install/root
+mkdir -p "$MNT"
+grep -q " $MNT " /proc/mounts && umount "$MNT"
+grep -q "^/dev/$ud " /proc/mounts && die "eMMC userdata 正被掛載，請先卸載"
+mkfs.ext4 -q -F -L m2c-emmc-root -O ^64bit,^metadata_csum "/dev/$ud" || die "建立 ext4 失敗"
+command -v tune2fs > /dev/null 2>&1 && { tune2fs -O ^orphan_file "/dev/$ud" > /dev/null 2>&1 || true; }
+f=$(dumpe2fs -h "/dev/$ud" 2> /dev/null | sed -n 's/^Filesystem features:[[:space:]]*//p')
+for x in 64bit metadata_csum orphan_file; do case " $f " in *" $x "*) die "新 ext4 有 U-Boot 讀不了的功能 $x" ;; esac; done
+mount "/dev/$ud" "$MNT" || die "掛載 eMMC userdata 失敗"
+# 保留 xattr／ACL：tar 真的支援才加（OpenWrt 的 GNU tar 沒有 ACL，會印警告）
+tx=; rm -rf "${TMPD:?}/m2c-tar-test"; mkdir -p "$TMPD/m2c-tar-test/x"
+if (cd /etc && tar --xattrs --acls -cf "$TMPD/m2c-tar-test/t.tar" hostname) > /dev/null 2>&1 &&
+	[ -z "$(tar --xattrs --xattrs-include='*.*' --acls -xf "$TMPD/m2c-tar-test/t.tar" -C "$TMPD/m2c-tar-test/x" 2>&1)" ]; then
+	tx="--xattrs --xattrs-include=*.* --acls"
+fi
+rm -rf "${TMPD:?}/m2c-tar-test"
+if [ $MODE = yocto ]; then
+	us=$(awk '$2 == "/mnt/userdata" { print $1 }' /proc/mounts)
+	if [ -n "$us" ]; then
+		say "複製 SD 的 /mnt/userdata（原廠系統的資料區）…"
+		(cd /mnt/userdata && tar --one-file-system $tx --numeric-owner -cpf - .) | (cd "$MNT" && tar $tx --numeric-owner -xpf -) || die "複製 /mnt/userdata 失敗"
+	fi
+	cat > "$MNT/m2c-emmc-installed" << EOT
+# m2c-emmc-install $VERSION 於 $(date '+%Y-%m-%dT%H:%M:%S%z') 從 $rootsrc 安裝（原廠 Yocto）
+source=$rootsrc
+nv_backup_on_source=$BK
+EOT
+	sync; umount "$MNT" || die "卸載失敗"
+	e2fsck -f -n "/dev/$ud" > /dev/null 2>&1 || say "注意：e2fsck -n 回報問題"
+else
+say "複製根目錄（$((used / 1024)) MiB）…"
+(cd / && tar --one-file-system $tx --numeric-owner -cpf - \
+	--exclude=./proc/* --exclude=./sys/* --exclude=./dev/* --exclude=./run/* --exclude=./tmp/* \
+	--exclude=./mnt/* --exclude=./media/* --exclude=./lost+found --exclude="./${BK#/}" .) |
+	(cd "$MNT" && tar $tx --numeric-owner -xpf -) || die "複製根目錄失敗"
+for d in proc sys dev run tmp mnt media; do mkdir -p "$MNT/$d"; done
+chmod 1777 "$MNT/tmp"
+# 根分割的身分：fstab／armbianEnv.txt／grub.cfg 裡舊的檔案系統 UUID 與 PARTUUID 換成 eMMC 的
+olduuid=$(blkid -s UUID -o value "$rootsrc"); oldpu=$(blkid -s PARTUUID -o value "$rootsrc")
+newuuid=$(blkid -s UUID -o value "/dev/$ud")
+[ -n "$olduuid" ] && [ -n "$newuuid" ] || die "讀不到檔案系統 UUID"
+for f in etc/fstab boot/armbianEnv.txt boot/grub/grub.cfg; do
+	[ -f "$MNT/$f" ] || continue
+	sed -i -e "s/$olduuid/$newuuid/g" ${oldpu:+-e "s/$oldpu/$ud_partuuid/g"} "$MNT/$f"
+done
+# eMMC 的 userdata 與 SD 的 p40 是同一個 PARTUUID（出廠 PAC 依名稱產生，每塊板子、每張原廠格式的卡都一樣，分區表又不能改），
+# 不帶 initrd 的發行版（GRUB 的 root=PARTUUID=）改成裝置路徑：eMMC 在這顆核心上固定是 mmcblk0。
+[ -f "$MNT/boot/grub/grub.cfg" ] && sed -i "s|root=PARTUUID=$ud_partuuid|root=/dev/$ud|g" "$MNT/boot/grub/grub.cfg"
+grep -q "$newuuid" "$MNT/etc/fstab" 2> /dev/null || say "注意：/etc/fstab 沒有根目錄的 UUID（這個發行版用別的方式掛根目錄）"
+mkdir -p "$MNT/var/lib/m2c"; touch "$MNT/var/lib/m2c/rootfs-grown"   # eMMC 的 userdata 已經是整個空間，不必擴大
+cat > "$MNT/etc/m2c-emmc-installed" << EOT
+# m2c-emmc-install $VERSION 於 $(date '+%Y-%m-%dT%H:%M:%S%z') 從 $rootsrc 安裝
+source=$rootsrc
+root=/dev/$ud
+root_uuid=$newuuid
+root_partuuid=$ud_partuuid
+nv_backup_on_source=$BK
+EOT
+sync
+umount "$MNT" || die "卸載失敗"
+e2fsck -f -n "/dev/$ud" > /dev/null 2>&1 || say "注意：e2fsck -n 回報問題"
+say "根目錄已複製到 eMMC userdata（UUID $newuuid）"
+fi
+
+# ---- 寫之後：受保護分割不變 ----
+say "核對受保護分割與 NV（約 1～2 分鐘）…"
+hash_protected > "$BK/protected-after.sha256"
+if cmp -s "$BK/protected-before.sha256" "$BK/protected-after.sha256"; then
+	say "受保護分割 $(wc -l < "$BK/protected-after.sha256") 項（NV／校準／產線資料、開機鏈以外的出廠分割、分區表、SPL）雜湊和安裝前相同；執行時 NV 由 modem 服務維護（安裝前已備份）"
+else
+	diff "$BK/protected-before.sha256" "$BK/protected-after.sha256" >&2
+	die "受保護分割有變動！NV 備份在 $BK"
+fi
+"$GUARD" lock
+say "完成。拔掉 SD 卡（或把開機開關撥到 eMMC）再開機，就會從 eMMC 開機。NV 備份：$BK"

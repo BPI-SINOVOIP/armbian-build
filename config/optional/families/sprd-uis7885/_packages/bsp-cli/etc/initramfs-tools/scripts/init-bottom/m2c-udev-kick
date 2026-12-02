@@ -1,0 +1,37 @@
+#!/bin/sh
+# BPI-M2C：initramfs 結束前 udev 佇列卡住時讓 udevd 繼續處理（2026-11-12 v19 trixie，systemd-udevd 257）。
+# 實測：一般重開約每 3～5 次一次，coldplug 之後 udevd 與 worker
+# 都閒著（epoll_wait）、/proc/locks 是空的，/run/udev/queue 卻一直在，佇列不會自己清空；init-bottom/udev 等 60 秒後 /dev
+# 搬不到新根目錄，run-init 開不了 /dev/console → 誤判沒有 /sbin/init → panic。
+# 改 log level 會讓 udevd 重設 worker，佇列隨即清空（run6 兩次都是這一步）；只 reload 不夠（run5 兩次 30 秒仍未清空），
+# start-exec-queue 也沒用。這裡先改 log level，再不行才 reload、最後重啟 udevd 並重新 trigger，每步等 10 秒，印出結果。
+# 排在 init-bottom/udev 之前（名稱排序），只在 5 秒清不空時動作。
+PREREQS=""
+prereqs() { echo "$PREREQS"; }
+case "$1" in
+prereqs)
+	prereqs
+	exit 0
+	;;
+esac
+command -v udevadm > /dev/null 2>&1 || exit 0
+udevadm settle --timeout=5 && exit 0
+echo "M2C: udev queue not empty after 5 s"
+for step in log-level reload restart; do
+	case $step in
+	log-level) udevadm control --log-level=debug && udevadm control --log-level=info ;;
+	reload) udevadm control --reload ;;
+	restart)
+		udevadm control --exit
+		/usr/lib/systemd/systemd-udevd --daemon --resolve-names=never
+		udevadm trigger --type=subsystems --action=add
+		udevadm trigger --type=devices --action=add
+		;;
+	esac
+	if udevadm settle --timeout=10; then
+		echo "M2C: udev queue drained after $step"
+		exit 0
+	fi
+	echo "M2C: udev queue still not empty after $step"
+done
+exit 0

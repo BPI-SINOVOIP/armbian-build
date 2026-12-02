@@ -1,0 +1,8 @@
+# BPI-M2C USB NCM 管理口：保留 m2c-usb-ncm 設定的固定 MAC（02:00:00:00:88:02）。
+# 不加這個檔，99-default.link 的 MACAddressPolicy=persistent 會把 u_ether 的位址換成依 machine-id 產生的值。
+[Match]
+OriginalName=usb0
+Driver=g_ether
+
+[Link]
+MACAddressPolicy=none

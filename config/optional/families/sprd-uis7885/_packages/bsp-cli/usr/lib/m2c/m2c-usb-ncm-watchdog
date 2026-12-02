@@ -1,0 +1,120 @@
+#!/bin/sh
+# BPI-M2C USB NCM 健康檢查。vendor dwc3／f_ncm 在重新列舉後偶爾卡住，2026-10-31 實機三種樣態：
+#   1. 主機列舉失敗後不再重試，UDC 一直停在 default／addressed；
+#   2. carrier up、主機一直送封包進來，板端交給驅動的封包卻一個都沒送完（IN 端點停住）；
+#   3. OUT 端 NTB 損壞（Wrong NTH SIGN），usb0 rx_errors 暴增。
+# 偵測到任一樣態持續一個觀察窗，就重啟 m2c-usb-ncm（重綁 UDC，等同重插線），並把計數器與 dwc3 訊息寫進 journal。
+# 只重啟 gadget：重綁 dwc3-sprd glue 會讓 vendor 核心 Oops，不做；也不自動重開機。
+# 連續重啟以指數退避（30 秒起、上限 10 分鐘），連續健康 5 分鐘後歸零。
+# 主機沒有送封包（介面關閉、只接充電器）時不判斷資料路徑，不會因此重啟。
+set -u
+# 環境變數只供主機端測試替換 sysfs 與重啟命令；板上一律用預設值。
+udc=${M2C_WD_UDC:-/sys/class/udc/25100000.dwc3}
+gadget=${M2C_WD_GADGET:-/sys/kernel/config/usb_gadget/m2c}
+net=${M2C_WD_NET:-/sys/class/net/usb0}
+uptime_file=${M2C_WD_UPTIME:-/proc/uptime}
+restart_cmd=${M2C_WD_RESTART:-systemctl restart m2c-usb-ncm.service}
+qdisc_cmd=${M2C_WD_QDISC:-tc -s qdisc show dev usb0}
+interval=${M2C_WD_INTERVAL:-5}
+window=${M2C_WD_WINDOW:-15}
+enum_limit=${M2C_WD_ENUM_LIMIT:-45}
+backoff_min=${M2C_WD_BACKOFF_MIN:-30}
+backoff_max=${M2C_WD_BACKOFF_MAX:-600}
+healthy_reset=${M2C_WD_HEALTHY_RESET:-300}
+
+now() { cut -d. -f1 "$uptime_file"; }
+rd() { cat "$1" 2>/dev/null || echo "${2:-}"; }
+# 印出 qdisc 已交給驅動的封包數與 backlog 封包數（第一個 qdisc 即 root）。
+qstat() {
+    $qdisc_cmd 2>/dev/null | awk '
+        /Sent/ && s == "" { s = $4 }
+        /backlog/ && b == "" { b = $3; sub(/p$/, "", b) }
+        END { print (s == "" ? 0 : s), (b == "" ? 0 : b) }'
+}
+
+backoff=$backoff_min
+hold_until=0
+restarts=0
+healthy_since=
+enum_since=
+win_t=
+
+snapshot() {
+    win_t=$(now)
+    win_if=$(rd "$net/ifindex" none)
+    win_rx=$(rd "$net/statistics/rx_packets" 0)
+    win_tx=$(rd "$net/statistics/tx_packets" 0)
+    win_err=$(rd "$net/statistics/rx_errors" 0)
+    set -- $(qstat)
+    win_sent=$1
+}
+
+recover() {
+    restarts=$((restarts + 1))
+    printf 'm2c-usb-ncm-watchdog：%s；重啟 m2c-usb-ncm（第 %s 次，之後 %s 秒內不再介入）\n' "$1" "$restarts" "$backoff"
+    printf '  udc=%s carrier=%s rx=%s tx=%s rx_errors=%s qdisc(sent,backlog)=%s\n' "$(rd "$udc/state" ?)" \
+        "$(rd "$net/carrier" ?)" "$(rd "$net/statistics/rx_packets" ?)" "$(rd "$net/statistics/tx_packets" ?)" \
+        "$(rd "$net/statistics/rx_errors" ?)" "$(qstat | tr ' ' ,)"
+    dmesg 2>/dev/null | grep -E 'dwc3|USB_STATE|configfs-gadget|NTH|remote wakeup' | tail -n 12 | sed 's/^/  /'
+    $restart_cmd || printf 'm2c-usb-ncm-watchdog：重啟命令失敗\n'
+    hold_until=$(($(now) + backoff))
+    backoff=$((backoff * 2))
+    [ "$backoff" -le "$backoff_max" ] || backoff=$backoff_max
+    healthy_since=
+    enum_since=
+    win_t=
+}
+
+printf 'm2c-usb-ncm-watchdog：開始（每 %s 秒檢查，資料路徑觀察窗 %s 秒）\n' "$interval" "$window"
+while sleep "$interval"; do
+    t=$(now)
+    # 管理員停掉 m2c-usb-ncm（gadget 未綁 UDC）時不介入。
+    [ "$(rd "$gadget/UDC")" = "$(basename "$udc")" ] || { enum_since=; win_t=; continue; }
+    [ "$t" -ge "$hold_until" ] || continue
+    state=$(rd "$udc/state" unknown)
+
+    # 樣態 1：主機正在列舉（default／addressed）卻遲遲進不了 configured。
+    case "$state" in
+        default|addressed) [ -n "$enum_since" ] || enum_since=$t ;;
+        *) enum_since= ;;
+    esac
+    if [ -n "$enum_since" ] && [ $((t - enum_since)) -ge "$enum_limit" ]; then
+        recover "UDC 停在 $state 已 $((t - enum_since)) 秒，主機列舉未完成"
+        continue
+    fi
+
+    if [ "$state" != configured ] || [ "$(rd "$net/carrier" 0)" != 1 ]; then
+        win_t=
+        healthy_since=
+        continue
+    fi
+    [ -n "$win_t" ] && [ "$(rd "$net/ifindex" none)" = "$win_if" ] || { snapshot; continue; }
+    [ $((t - win_t)) -ge "$window" ] || continue
+
+    rx=$(rd "$net/statistics/rx_packets" 0)
+    tx=$(rd "$net/statistics/tx_packets" 0)
+    err=$(rd "$net/statistics/rx_errors" 0)
+    set -- $(qstat)
+    sent=$1 backlog=$2
+    drx=$((rx - win_rx)) dtx=$((tx - win_tx)) derr=$((err - win_err)) dsent=$((sent - win_sent))
+    snapshot
+
+    # 樣態 3：OUT 端 NTB 解不開。
+    if [ "$derr" -ge 10 ]; then
+        recover "${window} 秒內 rx_errors 增加 $derr"
+        continue
+    fi
+    # 樣態 2：主機持續送進來、板端有封包要送，但一個都沒送完。
+    if [ "$drx" -ge 3 ] && [ "$dtx" -eq 0 ] && { [ "$dsent" -ge 2 ] || [ "$backlog" -ge 1 ]; }; then
+        recover "${window} 秒內收到 $drx 個封包、交給驅動 $dsent 個（backlog $backlog），送出 0 個"
+        continue
+    fi
+
+    if [ "$dtx" -gt 0 ]; then
+        [ -n "$healthy_since" ] || healthy_since=$t
+        if [ $((t - healthy_since)) -ge "$healthy_reset" ] && [ "$backoff" -ne "$backoff_min" ]; then
+            printf 'm2c-usb-ncm-watchdog：連續健康 %s 秒，退避歸零（先前重啟 %s 次）\n' "$((t - healthy_since))" "$restarts"
+            backoff=$backoff_min
+        fi
+    fi
+done

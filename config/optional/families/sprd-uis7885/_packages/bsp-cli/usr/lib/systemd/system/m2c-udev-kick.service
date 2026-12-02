@@ -1,0 +1,16 @@
+[Unit]
+Description=BPI-M2C 開機 udev 佇列卡住時叫醒 systemd-udevd（systemd 257＋5.4 核心）
+Documentation=file:///usr/lib/m2c/m2c-udev-kick
+# coldplug（systemd-udev-trigger）之後在背景等佇列清空；Type=exec 不擋開機。佇列 10 秒沒清空且 worker 都閒著才動作。
+DefaultDependencies=no
+After=systemd-udevd.service systemd-udev-trigger.service
+Before=shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=exec
+ExecStart=/usr/lib/m2c/m2c-udev-kick
+TimeoutStopSec=5
+
+[Install]
+WantedBy=sysinit.target

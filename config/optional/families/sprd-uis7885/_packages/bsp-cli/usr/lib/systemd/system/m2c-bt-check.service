@@ -1,0 +1,11 @@
+[Unit]
+Description=BPI-M2C 藍牙控制器設定檢查（bluetoothd 初始設定失敗時重啟 bluetoothd）
+Documentation=file:///usr/lib/m2c/m2c-bt-check
+# 由 m2c-bt.service 的 Wants= 帶起（每次 hciattach_sprd 接上 hci0）；m2c-bt 是 Type=simple，啟動後立刻 active，這裡接著跑。
+# 不排在 bluetooth.service 之後（m2c-bt-check 會重啟 bluetoothd；有 After= 時 restart 會等本服務結束而互等），腳本自己等 bluetoothd。
+After=m2c-bt.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/m2c/m2c-bt-check
+TimeoutStartSec=300

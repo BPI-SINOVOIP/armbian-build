@@ -1,0 +1,18 @@
+# BPI-M2C USB NCM 管理口：固定位址，與主機 192.168.88.1/24 對接；不設閘道與 DNS。
+# 板上 PMIC RTC 斷電後會被重設為 1970，經這個介面向主機 NTP 對時（主機需允許 192.168.88.0/24）。
+# usb0 列入 online 判斷；板載網口（enp17s0，netplan 的 all-eth-interfaces）也列入。只接其中一個時 networkd 為 partial，
+# timesyncd 視為有網路、Armbian apt-daily-upgrade 的 wait-online --any 也會成立；兩個都接才是 online。
+# 開機時沒有服務等 network-online.target，不接主機也不拖慢開機（erspan0 另見 05-m2c-erspan0.network）。
+# NTP=192.168.88.1 是 link 伺服器；發行版的 NTP 伺服器由板族另列為 system 清單（timesyncd.conf.d/50-m2c-ntp.conf）。
+[Match]
+Name=usb0
+
+[Link]
+RequiredForOnline=routable
+
+[Network]
+Address=192.168.88.2/24
+ConfigureWithoutCarrier=yes
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+NTP=192.168.88.1

@@ -1,0 +1,2 @@
+# BPI-M2C：sprdbt_tty 建立 /dev/ttyBT0 時啟動 m2c-bt.service（hciattach_sprd），藍牙 hci0 才會出現。
+KERNEL=="ttyBT0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="m2c-bt.service"

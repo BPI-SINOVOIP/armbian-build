@@ -1,0 +1,5 @@
+#!/bin/sh
+# initramfs-tools post-update hook：參數為核心版本與 initrd 路徑；只處理 BPI-M2C 的 vendor 5.4.180 核心
+# （v27.2 以前的預建套件是 5.4.180，v28 起 Armbian 從原始碼編的是 5.4.180-vendor-sprd-uis7885）。
+case "$1" in 5.4.180 | 5.4.180-*) ;; *) exit 0 ;; esac
+exec /usr/lib/m2c/m2c-update-boot-env "$1"

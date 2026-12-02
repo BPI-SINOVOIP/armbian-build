@@ -1,0 +1,22 @@
+# BPI-M2C Armbian（sprd-uis7885）：boot.scr 只匯入下列與 rootdev、rootfstype、m2c_partuuid 欄位。
+# boardargs 為 2026-10-30 實機通過的板級參數，移除 console、loglevel、initcall_debug、printk.devkmsg 與 panic=0；
+# 主控台與日誌等級改由 console、earlycon、verbosity 控制，panic 固定 10 秒後重開。
+# initcall_blacklist=sprd_dump_io_init：vendor minidump 的 io panic 通知會在 panic 時不上鎖走訪全部裝置；
+# Oops 發生在裝置移除途中時（2026-10-31 實機）它會再 NULL deref，在 die_lock 下自鎖，panic=10 不會重開。
+# 本板 sysdump 未啟用（regmap is NULL），停用此通知不影響其他功能。
+# lcd_name：核心 sprd-drm 以 /chosen bootargs 裡第一個 lcd_name= 找 /lcds 節點；HDMI 經 LT8912B，1920x1080（v14 起）。
+# m2c_display（v18 起）：auto（預設：U-Boot 偵測到 7 吋屏的觸控 IC 就用屏，否則 HDMI）、hdmi、lcd（7 吋 MIPI 屏，接 CN6601）。
+#   HDMI 與屏二選一、重開生效，用 m2c-display auto|hdmi|lcd 切換；用屏時 U-Boot 點亮 dsi1、boot.scr 套 sprd-m2c-lcd7.dtbo
+#   並把 lcd_name=lcd_jd9365_mipi_wxga 放在 boardargs 前面。
+# m2c_boot（v21 起）：grub＝boot.scr 準備好 DT 與板級參數後交給 GRUB（GRUB 版映像才有 /EFI/BOOT/BOOTAA64.EFI，會自動加這行）；
+#   沒有這行或其他值＝傳統方式，boot.scr 直接開機。兩種重開生效。
+verbosity=4
+m2c_display=auto
+console=serial
+earlycon=on
+overlay_prefix=sprd
+overlays=
+user_overlays=
+m2c_verify=sha256
+boardargs=initcall_blacklist=sprd_dump_io_init dummy_hcd.num=0 swiotlb=1 sprdboot.hardware=uis7885_1c10 sprdboot.dtbo_idx=0 lcd_id=ID8279 lcd_name=lcd_lt8912b_bridge_mipi_fhd lcd_base=b0000000 lcd_size=1920x1080 logo_bpix=24 sprdboot.auto.efuse=T820 sysdump_magic=80001000 sysdump_re_flag=1 sprdboot.wdten=0 sprdboot.dswdten=enabled modem=shutdown rfboard.id=2 rfhw.id=18432 crystal=5 32k.less=0 pcb.version=0 sprdboot.pmic.chipid=7520 cpcmdline=end sprdboot.mode=normal sprdboot.serialno=1122334455667788 charge.shutdown_rtc_time=-1 charge.charge_cycle=-1 charge.basp=-1 charge.total_mah=-1 sprdboot.dvfs_set=0x0,0,0
+extraargs=

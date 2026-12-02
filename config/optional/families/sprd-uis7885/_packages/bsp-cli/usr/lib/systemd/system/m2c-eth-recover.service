@@ -1,0 +1,14 @@
+[Unit]
+Description=BPI-M2C 板載網口自我修復（開機沒有 link、執行中網卡當掉時重新上電 RTL8111H）
+Documentation=file:///usr/lib/m2c/m2c-eth-recover
+After=systemd-modules-load.service
+ConditionPathIsDirectory=/sys/module/m2c_rtl8111_power
+
+[Service]
+# simple：等待期間不擋開機完成（is-system-running 不會停在 starting）
+Type=simple
+Environment=M2C_ER_WATCH=1
+ExecStart=/usr/lib/m2c/m2c-eth-recover
+
+[Install]
+WantedBy=multi-user.target

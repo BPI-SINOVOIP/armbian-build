@@ -1,0 +1,84 @@
+#!/bin/sh
+# BPI-M2C Armbian GRUB 版（v21，2026-11-16）：依 /boot/armbianEnv.txt 產生 /boot/grub/grub.cfg 與 m2c-os.cfg。
+# 開機鏈：U-Boot v4.5 → boot.scr（讀 armbianEnv.txt、套 DT overlay、決定 HDMI／7 吋屏，把板級參數〔console、lcd_name、
+# boardargs…〕寫進 DT /chosen m2c,bootargs）→ bootefi GRUB 2.14 → Linux 5.4.180（v28 起 5.4.180-vendor-sprd-uis7885）。核心 m2c32 起把 m2c,bootargs 接在命令列
+# 後面，所以這裡的 Armbian 項目只帶根目錄、日誌等級、extraargs。救援系統／NFS／其他裝置用 /usr/share/m2c/grub 的範本，
+# m2c_args 放靜態板級參數給其他裝置上的系統（舊核心不讀 /chosen）。
+# 傳統 boot.scr 版（沒有 /EFI/BOOT/BOOTAA64.EFI）什麼都不做。內容沒變就不寫；要寫時先寫暫存檔、sync 再 mv
+# （U-Boot 與 GRUB 都不重播 ext4 日誌，斷電不能留半個檔）。
+# 用法：m2c-grub-sync（m2c-grub-sync.service 每次開機跑；改了 armbianEnv.txt 想馬上生效也可手動跑）
+set -eu
+ENV=/boot/armbianEnv.txt
+T=/usr/share/m2c/grub
+G=/boot/grub
+if [ ! -f /EFI/BOOT/BOOTAA64.EFI ] || [ ! -f "$T/grub-gfx-head.cfg" ] || [ ! -f "$T/grub-m2c-boot.cfg" ]; then
+	echo "m2c-grub-sync：沒有 GRUB（傳統 boot.scr 版），不處理"
+	exit 0
+fi
+get() { sed -n "s/^$1=//p" "$ENV" | tail -n 1; }
+rootdev=$(get rootdev)
+rootfstype=$(get rootfstype)
+verbosity=$(get verbosity)
+extraargs=$(get extraargs)
+boardargs=$(get boardargs)
+partuuid=$(get m2c_partuuid)
+console=$(get console)
+earlycon=$(get earlycon)
+[ -n "$rootdev" ] || { echo "m2c-grub-sync：$ENV 沒有 rootdev" >&2; exit 1; }
+[ -n "$partuuid" ] || { echo "m2c-grub-sync：$ENV 沒有 m2c_partuuid" >&2; exit 1; }
+: "${rootfstype:=ext4}" "${verbosity:=4}"
+case $console in
+	display) con="console=tty1" ;;
+	both) con="console=ttyS1,921600n8 console=tty1" ;;
+	*) con="console=ttyS1,921600n8" ;;
+esac
+[ "$earlycon" = on ] && con="earlycon $con"
+
+ver=$(sed -n 's/^VERSION=//p' /etc/armbian-release 2> /dev/null | tr -d '"')
+code=$(. /etc/os-release && echo "${VERSION_CODENAME:-$ID}")
+name="Armbian${ver:+ $ver} $(echo "$code" | cut -c1 | tr '[:lower:]' '[:upper:]')$(echo "$code" | cut -c2-)"
+[ -x /usr/bin/xfce4-session ] && name="$name Desktop"
+base="root=$rootdev rootwait rootfstype=$rootfstype"
+# 核心檔名：v28 起 Armbian 從原始碼編的核心是 vmlinuz-5.4.180-vendor-sprd-uis7885（v27.2 以前 vmlinuz-5.4.180）；取 /boot 裡版本最新的
+kver=$(ls /boot/vmlinuz-5.4.180* 2> /dev/null | sed 's#^/boot/vmlinuz-##' | sort -V | tail -1)
+[ -n "$kver" ] || { echo "m2c-grub-sync：/boot 沒有 vmlinuz-5.4.180*" >&2; exit 1; }
+
+mkdir -p "$G"
+new=$(mktemp "$G/.grub.cfg.XXXXXX")
+{
+	echo "# BPI-M2C $name（Armbian GRUB 版）：m2c-grub-sync 依 /boot/armbianEnv.txt 產生，手改會被蓋掉；參數請改 armbianEnv.txt。"
+	echo "# U-Boot → boot.scr（DT overlay、HDMI／7 吋屏、板級參數寫 /chosen m2c,bootargs）→ GRUB 2.14 → Linux $kver"
+	cat "$T/grub-gfx-head.cfg"
+	echo "set m2c_partuuid=$partuuid"
+	echo "set m2c_kernel=/boot/vmlinuz-$kver"
+	echo "set m2c_args=\"$con consoleblank=0 panic=10 $boardargs\""
+	for e in "|loglevel=$verbosity" " (verbose boot)|loglevel=7" " (recovery mode)|loglevel=7 systemd.unit=rescue.target" \
+		" (emergency shell)|loglevel=7 systemd.unit=emergency.target"; do
+		printf 'menuentry "%s - BPI-M2C%s" --class armbian {\n\tlinux /boot/vmlinuz-%s %s %s %s m2c.boot=grub\n\tinitrd /boot/initrd.img-%s\n}\n' \
+			"$name" "${e%%|*}" "$kver" "$base" "${e#*|}" "$extraargs" "$kver"
+	done
+	cat "$T/grub-m2c-boot.cfg"
+} > "$new"
+os=$(mktemp "$G/.m2c-os.cfg.XXXXXX")
+printf '# 給別張卡／USB 碟的 GRUB 掃描時顯示（grub-m2c-boot.cfg）\nset m2c_os_name="%s"\nset m2c_os_kind=systemd\nset m2c_os_args=""\n' "$name" > "$os"
+
+changed=
+for pair in "$new:grub.cfg" "$os:m2c-os.cfg"; do
+	src=${pair%%:*}
+	dst=$G/${pair#*:}
+	if [ -f "$dst" ] && cmp -s "$src" "$dst"; then
+		rm -f "$src"
+	else
+		chmod 0644 "$src"
+		sync "$src"
+		mv "$src" "$dst"
+		changed="$changed ${pair#*:}"
+	fi
+done
+if [ ! -f "$G/grub.cfg.m2c-default" ] || ! cmp -s "$G/grub.cfg" "$G/grub.cfg.m2c-default"; then
+	cp "$G/grub.cfg" "$G/.grub.cfg.m2c-default.new"
+	sync "$G/.grub.cfg.m2c-default.new"
+	mv "$G/.grub.cfg.m2c-default.new" "$G/grub.cfg.m2c-default"
+fi
+sync
+if [ -n "$changed" ]; then echo "m2c-grub-sync：已更新$changed（$name）"; else echo "m2c-grub-sync：沒有變更"; fi

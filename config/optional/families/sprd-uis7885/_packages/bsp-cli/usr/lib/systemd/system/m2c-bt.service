@@ -1,0 +1,25 @@
+[Unit]
+Description=BPI-M2C 藍牙（UMW2652）：hciattach_sprd 接上 /dev/ttyBT0
+Documentation=file:///usr/lib/m2c/m2c-wcn
+# 由 90-m2c-bt.rules 在 /dev/ttyBT0 出現時啟動（m2c-wcn 載入 sprdbt_tty 之後），裝置消失就停止
+BindsTo=dev-ttyBT0.device
+After=dev-ttyBT0.device
+Before=bluetooth.service
+# v22（11-19）：hci0 註冊與 HCI_UART_PROTO_READY 的競爭偶爾讓 bluetoothd 的初始設定失敗（沒有 LE／SSP、掃描被拒），
+# m2c-bt-check.service 檢查到才重啟 bluetoothd。不放 ExecStartPost：本服務排在 bluetooth.service 之前，在啟動中重啟 bluetoothd 會互等。
+Wants=m2c-bt-check.service
+
+[Service]
+Type=simple
+# libbt 第一次執行時隨機產生藍牙位址並存到 /etc/productinfo/btmac.txt，之後沿用（每片板子固定）
+ExecStartPre=/bin/mkdir -p /etc/productinfo
+# 原廠驅動註冊的 rfkill 預設是 soft block；以 rfkill 對整個 bluetooth 類型解除，之後出現的 hci0 也跟著解除
+ExecStartPre=-/usr/sbin/rfkill unblock bluetooth
+Environment=LD_LIBRARY_PATH=/usr/lib/m2c/bt
+# -n：留在前景（不加會 fork 到背景，systemd 把服務當成已結束並清掉，hci0 跟著消失）
+ExecStart=/usr/lib/m2c/bt/hciattach_sprd -n /dev/ttyBT0 sprd
+Restart=on-failure
+RestartSec=5
+# v25（11-23）：hciattach_sprd 不理 SIGTERM（卡在 tty 讀取），關機／重開都要等滿預設 90 秒才被 SIGKILL；
+# 它沒有要存的狀態（藍牙位址早已寫在 /etc/productinfo），5 秒就直接結束
+TimeoutStopSec=5

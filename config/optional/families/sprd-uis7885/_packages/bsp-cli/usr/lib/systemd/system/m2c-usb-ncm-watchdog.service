@@ -1,0 +1,16 @@
+[Unit]
+Description=BPI-M2C USB NCM 健康檢查（卡住時重綁 gadget）
+Documentation=file:///usr/lib/m2c/m2c-usb-ncm-watchdog
+After=m2c-usb-ncm.service
+# USB-A 主機 DTB（m2c9 起預設）usb3 沒有 extcon、Type-C 只供電，沒有 UDC，不啟動 USB NCM
+ConditionPathExists=/proc/device-tree/soc/ipa-apb/usb3@25100000/extcon
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/m2c/m2c-usb-ncm-watchdog
+Restart=on-failure
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
